@@ -2,6 +2,7 @@
 //! backed by `mf-core` native capture and `mf-protocol` v2 wire frames.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,10 +27,10 @@ type SharedClients = Arc<Mutex<HashMap<Position, ClientHandle>>>;
 
 pub async fn run(cfg: LegacyConfig, demo: bool) -> Result<()> {
     let layout = cfg.layout();
-    let listener = TcpListener::bind(&cfg.server.bind)
-        .await
-        .with_context(|| format!("binding {}", cfg.server.bind))?;
-    tracing::info!(addr = %cfg.server.bind, screens = layout.screens.len(), "server listening");
+    let bind: SocketAddr = cfg.server.bind.parse().context("expected a loopback socket address")?;
+    anyhow::ensure!(bind.ip().is_loopback(), "the unencrypted legacy server requires a loopback address");
+    let listener = TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))?;
+    tracing::info!(%bind, screens = layout.screens.len(), "legacy loopback server listening");
 
     let clients: SharedClients = Arc::new(Mutex::new(HashMap::new()));
 
@@ -66,7 +67,9 @@ async fn handle_client(
     let peer = stream.peer_addr().ok();
     stream.set_nodelay(true).ok();
 
-    let (name, width, height) = match handshake(&mut stream, &cfg).await? {
+    let (name, width, height) = match tokio::time::timeout(Duration::from_secs(8), handshake(&mut stream, &cfg))
+        .await.context("legacy server handshake timed out")??
+    {
         Some(accepted) => accepted,
         None => return Ok(()),
     };

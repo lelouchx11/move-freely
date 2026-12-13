@@ -14,6 +14,10 @@ use mf_core::{
     MoveFreelyEngine,
 };
 
+use mf_core::network::{LocalAdvertiseState, NetworkManager};
+use mf_core::security::{validate_pairing_pin, DeviceIdentity, PairingManager, TrustedPeerStore};
+use std::sync::{Arc, Mutex};
+
 #[derive(Parser)]
 #[command(
     name = "mf",
@@ -59,7 +63,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Legacy v1-compatible server role (supports `--demo` scripted testing).
+    /// Unencrypted loopback-only development server (supports `--demo`).
     Serve {
         /// Path to the TOML layout config.
         #[arg(short, long, default_value = "config/layout.toml")]
@@ -71,7 +75,7 @@ enum Command {
     /// Legacy v1-compatible client role (supports `--echo` testing).
     Connect {
         /// Server address, e.g. `192.168.1.10:24800`.
-        addr: String,
+        addr: SocketAddr,
         /// This screen's name; must match a `[[screen]]` in the server config.
         #[arg(short, long)]
         name: String,
@@ -121,6 +125,9 @@ async fn main() -> Result<()> {
             headless,
             echo,
         } => {
+            if let Some(pin) = pin.as_deref().filter(|pin| !pin.eq_ignore_ascii_case("auto")) {
+                validate_pairing_pin(pin)?;
+            }
             let dir = data_dir.unwrap_or_else(mf_core::config::default_data_dir);
             let mut cfg = AppConfig::load_or_create(&dir.join("config.toml"))?;
             if let Some(p) = port {
@@ -191,21 +198,26 @@ async fn main() -> Result<()> {
             pin,
             data_dir,
         } => {
+            validate_pairing_pin(&pin)?;
             let dir = data_dir.unwrap_or_else(mf_core::config::default_data_dir);
-            let mut cfg = AppConfig::load_or_create(&dir.join("config.toml"))?;
-            cfg.listen_port = 0;
-            let (handle, _) = MoveFreelyEngine::start(
-                Some(dir),
-                Some(cfg),
-                EngineMode::Headless {
-                    echo: false,
-                    monitors: vec![],
-                },
-            )
-            .await?;
-            handle.pair_with_addr(addr, None, pin).await?;
+            let cfg = AppConfig::load_or_create(&dir.join("config.toml"))?;
+            let local = LocalAdvertiseState {
+                name: cfg.device_name.clone(),
+                monitors: Vec::new(),
+                capabilities: Default::default(),
+                active_controller: None,
+            };
+            let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let net = NetworkManager::new(
+                DeviceIdentity::load_or_generate(&dir)?,
+                TrustedPeerStore::load_or_create(&dir)?,
+                Arc::new(PairingManager::new()),
+                Arc::new(Mutex::new(cfg)),
+                local,
+                events,
+            );
+            net.pair_with_addr(addr, None, &pin).await?;
             tracing::info!(%addr, "Successfully paired and trusted peer");
-            handle.shutdown();
             Ok(())
         }
         Command::Serve { config, demo } => {

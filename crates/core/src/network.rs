@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::config::AppConfig;
 use crate::security::{
     cert_fingerprint, compute_pair_proof, is_allowed_peer_ip, now_unix_secs, random_bytes,
-    random_u64, verify_pair_proof, DeviceIdentity, PairingManager, TrustedPeer, TrustedPeerStore,
+    random_u64, validate_pairing_pin, verify_pair_proof, DeviceIdentity, PairingManager, TrustedPeer, TrustedPeerStore,
     TLS_EKM_LABEL,
 };
 
@@ -29,6 +29,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const PAIR_CONSENT_TIMEOUT: Duration = Duration::from_secs(45);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(7);
+const MAX_POINTER_BATCH: usize = 128;
 
 /// Inbound event delivered from network peers up to the engine.
 #[derive(Debug)]
@@ -51,6 +52,47 @@ pub enum NetworkEvent {
         device_id: DeviceId,
         latency_ms: u64,
     },
+}
+
+/// Drains older absolute pointer samples when the engine is catching up.
+pub(crate) struct IncomingEvents {
+    rx: mpsc::UnboundedReceiver<NetworkEvent>,
+    deferred: Option<NetworkEvent>,
+}
+
+impl IncomingEvents {
+    pub(crate) fn new(rx: mpsc::UnboundedReceiver<NetworkEvent>) -> Self {
+        Self {
+            rx,
+            deferred: None,
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<NetworkEvent> {
+        let mut event = match self.deferred.take() {
+            Some(event) => event,
+            None => self.rx.recv().await?,
+        };
+        if let NetworkEvent::ControlMessage {
+            from,
+            msg: msg @ Message::PointerMoveAbs { .. },
+        } = &mut event
+        {
+            // Never wait to form a batch, and yield back to the engine after
+            // a bounded amount of work even if movement is still coming in.
+            for _ in 1..MAX_POINTER_BATCH {
+                let Ok(next) = self.rx.try_recv() else { break };
+                if let NetworkEvent::ControlMessage { from: peer, msg: motion } = &next {
+                    if peer == from && merge_pointer_motion(msg, motion) {
+                        continue;
+                    }
+                }
+                self.deferred = Some(next);
+                break;
+            }
+        }
+        Some(event)
+    }
 }
 
 #[derive(Debug)]
@@ -97,15 +139,10 @@ impl HighPriorityQueue {
         let mut pending = self.pending.lock().unwrap();
         // A newer absolute sample supersedes a queued sample. Keep clicks,
         // key events and focus changes in their original order.
-        if let (
-            Some(Message::PointerMoveAbs { x, y, dx, dy }),
-            Message::PointerMoveAbs { x: next_x, y: next_y, dx: next_dx, dy: next_dy },
-        ) = (pending.back_mut(), &msg)
+        if pending
+            .back_mut()
+            .is_some_and(|last| merge_pointer_motion(last, &msg))
         {
-            *x = *next_x;
-            *y = *next_y;
-            *dx = dx.saturating_add(*next_dx);
-            *dy = dy.saturating_add(*next_dy);
             return;
         }
         let was_empty = pending.is_empty();
@@ -125,6 +162,21 @@ impl HighPriorityQueue {
             self.ready.notified().await;
         }
     }
+}
+
+fn merge_pointer_motion(older: &mut Message, newer: &Message) -> bool {
+    let (
+        Message::PointerMoveAbs { x, y, dx, dy },
+        Message::PointerMoveAbs { x: next_x, y: next_y, dx: next_dx, dy: next_dy },
+    ) = (older, newer)
+    else {
+        return false;
+    };
+    *x = *next_x;
+    *y = *next_y;
+    *dx = dx.saturating_add(*next_dx);
+    *dy = dy.saturating_add(*next_dy);
+    true
 }
 
 #[derive(Clone)]
@@ -226,23 +278,23 @@ impl NetworkManager {
         }
     }
 
-    /// Stream a bulk binary chunk over the dedicated Data channel if connected,
-    /// falling back to waiting briefly for the Data channel.
+    /// Wait briefly for the companion Data channel when sessions first connect.
     pub async fn send_data_chunk(&self, id: &DeviceId, chunk: BinaryChunk) -> Result<()> {
-        let tx = {
-            let guard = self.sessions.lock().unwrap();
-            guard
-                .get(id)
-                .and_then(|s| s.data_tx.lock().unwrap().clone())
-        };
-        if let Some(tx) = tx {
-            tx.send(WireFrame::Chunk(chunk))
-                .await
-                .map_err(|_| anyhow!("data channel closed"))?;
-            return Ok(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let tx = {
+                let guard = self.sessions.lock().unwrap();
+                let session = guard.get(id).context("control session disconnected")?;
+                let tx = session.data_tx.lock().unwrap().clone();
+                tx
+            };
+            if let Some(tx) = tx {
+                tx.send(WireFrame::Chunk(chunk)).await.context("data channel closed")?;
+                return Ok(());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "data channel not connected for peer {id}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        // Fallback: if data channel isn't established yet, fail cleanly so caller can retry or skip.
-        bail!("data channel not connected for peer {id}")
     }
 
     pub fn disconnect_peer(&self, id: &DeviceId, reason: &str) {
@@ -417,6 +469,13 @@ impl NetworkManager {
                     return Ok(());
                 }
 
+                if matches!(channel, ChannelRole::Data) && !self.is_control_session(&peer_fp, session_nonce) {
+                    write_frame(&mut tls, &Message::Reject {
+                        reason: "data channel has no matching control session".into(),
+                    }).await?;
+                    return Ok(());
+                }
+
                 let local = self.local_state.lock().unwrap().clone();
                 write_frame(
                     &mut tls,
@@ -435,7 +494,7 @@ impl NetworkManager {
 
                 let _ = self
                     .trust_store
-                    .update_seen(&peer_fp, &name, Some(peer_addr));
+                    .update_seen(&peer_fp, &name, None);
 
                 match channel {
                     ChannelRole::Control => {
@@ -516,26 +575,11 @@ impl NetworkManager {
             .await;
             return Ok(());
         }
-        if let Err(e) = self.pairing.check_rate_limit() {
-            let _ = write_frame(
-                &mut tls,
-                &Message::PairReject {
-                    reason: e.to_string(),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-
-        // If user already opened a PIN window, use it; otherwise generate an on-demand PIN
-        // and ask the UI/CLI for explicit consent.
-        let mut needs_prompt = false;
-        let pin = match self.pairing.current_pin() {
-            Some(p) => p,
-            None => {
-                needs_prompt = true;
-                self.pairing
-                    .open_window(None, Duration::from_secs(120))?
+        let code = match self.pairing.code_for_attempt() {
+            Ok(code) => code,
+            Err(e) => {
+                write_frame(&mut tls, &Message::PairReject { reason: e.to_string() }).await?;
+                return Ok(());
             }
         };
 
@@ -554,7 +598,7 @@ impl NetworkManager {
         )
         .await?;
 
-        if needs_prompt {
+        if code.requires_consent() {
             let (resp_tx, resp_rx) = oneshot::channel();
             let _ = self
                 .event_tx
@@ -563,7 +607,7 @@ impl NetworkManager {
                     name: name.clone(),
                     os,
                     addr: peer_addr,
-                    pin: pin.clone(),
+                    pin: code.pin.clone(),
                     responder: resp_tx,
                 }));
             let allowed = tokio::time::timeout(PAIR_CONSENT_TIMEOUT, resp_rx)
@@ -572,7 +616,6 @@ impl NetworkManager {
                 .and_then(|r| r.ok())
                 .unwrap_or(false);
             if !allowed {
-                self.pairing.close_window();
                 let _ = write_frame(
                     &mut tls,
                     &Message::PairReject {
@@ -599,30 +642,20 @@ impl NetworkManager {
             }
         };
 
-        let expected = compute_pair_proof(
-            &pin,
-            b"client",
-            &ekm,
-            &client_nonce,
-            &server_nonce,
-            &peer_fp,
-            &self.identity.device_id,
-        );
-        if !verify_pair_proof(&expected, &proof) {
-            self.pairing.record_failure();
-            let _ = write_frame(
-                &mut tls,
-                &Message::PairReject {
-                    reason: "invalid pairing PIN".into(),
-                },
-            )
-            .await;
+        let verification = self.pairing.verify_attempt(&code, |pin| {
+            let expected = compute_pair_proof(
+                pin, b"client", &ekm, &client_nonce, &server_nonce,
+                &peer_fp, &self.identity.device_id,
+            );
+            verify_pair_proof(&expected, &proof)
+        });
+        if let Err(e) = verification {
+            write_frame(&mut tls, &Message::PairReject { reason: e.to_string() }).await?;
             return Ok(());
         }
 
-        self.pairing.record_success();
         let server_proof = compute_pair_proof(
-            &pin,
+            &code.pin,
             b"server",
             &ekm,
             &client_nonce,
@@ -630,14 +663,6 @@ impl NetworkManager {
             &peer_fp,
             &self.identity.device_id,
         );
-        write_frame(
-            &mut tls,
-            &Message::PairAccept {
-                proof_hmac: server_proof,
-            },
-        )
-        .await?;
-
         let now = now_unix_secs();
         self.trust_store.upsert(TrustedPeer {
             device_id: peer_fp.clone(),
@@ -647,10 +672,18 @@ impl NetworkManager {
             os,
             arch,
             enabled: true,
-            last_addrs: vec![peer_addr],
+            last_addrs: Vec::new(),
             paired_at_unix: now,
             last_seen_unix: now,
         })?;
+        write_frame(
+            &mut tls,
+            &Message::PairAccept {
+                proof_hmac: server_proof,
+            },
+        )
+        .await?;
+
         tracing::info!(%name, peer = %peer_fp.short(), "paired new trusted peer");
         Ok(())
     }
@@ -662,6 +695,7 @@ impl NetworkManager {
         expected_id: Option<DeviceId>,
         pin: &str,
     ) -> Result<TrustedPeer> {
+        validate_pairing_pin(pin)?;
         let (lan_only, allow_routable) = {
             let cfg = self.config.lock().unwrap();
             (cfg.lan_only_ips, cfg.allow_routable_ips)
@@ -729,7 +763,7 @@ impl NetworkManager {
         }
 
         let client_proof = compute_pair_proof(
-            pin.trim(),
+            pin,
             b"client",
             &ekm,
             &client_nonce,
@@ -748,7 +782,7 @@ impl NetworkManager {
         match tokio::time::timeout(PAIR_CONSENT_TIMEOUT, read_wire_frame(&mut tls)).await?? {
             Some(WireFrame::Message(Message::PairAccept { proof_hmac })) => {
                 let expected_srv = compute_pair_proof(
-                    pin.trim(),
+                    pin,
                     b"server",
                     &ekm,
                     &client_nonce,
@@ -918,10 +952,15 @@ impl NetworkManager {
         )
         .await?;
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_wire_frame(&mut tls)).await?? {
-            Some(WireFrame::Message(Message::Welcome { .. })) => {}
+            Some(WireFrame::Message(Message::Welcome { device_id, session_nonce: nonce, .. }))
+                if device_id == peer_id && nonce == session_nonce => {}
             _ => bail!("data channel handshake rejected"),
         }
         self.run_data_loop(tls, peer_id, session_nonce).await
+    }
+
+    fn is_control_session(&self, id: &DeviceId, nonce: u64) -> bool {
+        self.sessions.lock().unwrap().get(id).is_some_and(|s| s.session_nonce == nonce)
     }
 
     fn should_accept_inbound_control(&self, peer_id: &DeviceId) -> bool {
@@ -948,23 +987,24 @@ impl NetworkManager {
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let latency_ms = Arc::new(AtomicU64::new(0));
 
-        // Replace any older session cleanly.
-        if let Some(old) = self.sessions.lock().unwrap().insert(
-            peer_id.clone(),
-            PeerSession {
-                info: info.clone(),
-                session_nonce,
-                high_queue: high_queue.clone(),
-                normal_tx,
-                data_tx: Mutex::new(None),
-                latency_ms: latency_ms.clone(),
-                cancel_tx,
-            },
-        ) {
-            let _ = old.cancel_tx.send(());
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(old) = sessions.insert(
+                peer_id.clone(),
+                PeerSession {
+                    info: info.clone(),
+                    session_nonce,
+                    high_queue: high_queue.clone(),
+                    normal_tx,
+                    data_tx: Mutex::new(None),
+                    latency_ms: latency_ms.clone(),
+                    cancel_tx,
+                },
+            ) {
+                let _ = old.cancel_tx.send(());
+            }
+            let _ = self.event_tx.send(NetworkEvent::PeerConnected(info));
         }
-
-        let _ = self.event_tx.send(NetworkEvent::PeerConnected(info.clone()));
         let mgr = self.clone();
 
         tokio::spawn(async move {
@@ -1040,12 +1080,8 @@ impl NetworkManager {
                             }
                         }
                     }
-                    Ok(Some(WireFrame::Chunk(chunk))) => {
-                        last_rx = Instant::now();
-                        let _ = mgr.event_tx.send(NetworkEvent::DataChunk {
-                            from: peer_id.clone(),
-                            chunk,
-                        });
+                    Ok(Some(WireFrame::Chunk(_))) => {
+                        break "binary chunk received on control channel".into();
                     }
                     Ok(None) => {
                         break "peer closed stream".into();
@@ -1057,19 +1093,9 @@ impl NetworkManager {
             };
 
             writer_task.abort();
-            let should_notify = {
-                let mut guard = mgr.sessions.lock().unwrap();
-                if guard
-                    .get(&peer_id)
-                    .is_some_and(|s| s.session_nonce == session_nonce)
-                {
-                    guard.remove(&peer_id);
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_notify {
+            let mut sessions = mgr.sessions.lock().unwrap();
+            if sessions.get(&peer_id).is_some_and(|s| s.session_nonce == session_nonce) {
+                sessions.remove(&peer_id);
                 let _ = mgr.event_tx.send(NetworkEvent::PeerDisconnected {
                     device_id: peer_id,
                     reason: disconnect_reason,
@@ -1096,11 +1122,15 @@ impl NetworkManager {
             if sess.session_nonce != session_nonce {
                 return Ok(());
             }
-            *sess.data_tx.lock().unwrap() = Some(tx);
+            let mut data_tx = sess.data_tx.lock().unwrap();
+            if data_tx.is_some() {
+                return Ok(());
+            }
+            *data_tx = Some(tx);
         }
 
         let (mut reader, mut writer) = tokio::io::split(tls);
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 if write_wire_frame(&mut writer, &frame).await.is_err() {
                     break;
@@ -1108,21 +1138,19 @@ impl NetworkManager {
             }
         });
 
-        while let Ok(Some(frame)) = read_wire_frame(&mut reader).await {
-            match frame {
-                WireFrame::Chunk(chunk) => {
-                    let _ = self.event_tx.send(NetworkEvent::DataChunk {
-                        from: peer_id.clone(),
-                        chunk,
-                    });
-                }
-                WireFrame::Message(msg) => {
-                    let _ = self.event_tx.send(NetworkEvent::ControlMessage {
-                        from: peer_id.clone(),
-                        msg,
-                    });
-                }
+        loop {
+            let frame = tokio::select! {
+                _ = &mut writer_task => break,
+                frame = read_wire_frame(&mut reader) => frame,
+            };
+            let Ok(Some(WireFrame::Chunk(chunk))) = frame else {
+                break;
+            };
+            let sessions = self.sessions.lock().unwrap();
+            if !sessions.get(&peer_id).is_some_and(|s| s.session_nonce == session_nonce) {
+                break;
             }
+            let _ = self.event_tx.send(NetworkEvent::DataChunk { from: peer_id.clone(), chunk });
         }
 
         writer_task.abort();
@@ -1154,6 +1182,49 @@ mod tests {
         assert_eq!(queue.recv().await, Message::PointerMoveAbs { x: 1000, y: 20, dx: 1000, dy: 0 });
         assert_eq!(queue.recv().await, click);
         assert_eq!(queue.recv().await, Message::PointerMoveAbs { x: 1010, y: 25, dx: 10, dy: 5 });
+    }
+
+    #[tokio::test]
+    async fn receiving_after_a_stall_skips_stale_positions_without_reordering_clicks() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut incoming = IncomingEvents::new(rx);
+        let controller = DeviceId::from("controller".to_string());
+        let other_peer = DeviceId::from("other".to_string());
+        let send = |from: &DeviceId, msg| {
+            tx.send(NetworkEvent::ControlMessage { from: from.clone(), msg }).unwrap();
+        };
+
+        for x in 1..=1_000 {
+            send(&controller, Message::PointerMoveAbs { x, y: 20, dx: 1, dy: 0 });
+        }
+        let click = Message::MouseButton { button: mf_protocol::Button::Left, pressed: true };
+        send(&controller, click.clone());
+        let other_motion = Message::PointerMoveAbs { x: 40, y: 30, dx: 2, dy: 2 };
+        let next_motion = Message::PointerMoveAbs { x: 1001, y: 25, dx: 1, dy: 5 };
+        send(&other_peer, other_motion.clone());
+        send(&controller, next_motion.clone());
+        drop(tx);
+
+        let mut position = 0;
+        let mut total_dx = 0;
+        for _ in 0..1_000_usize.div_ceil(MAX_POINTER_BATCH) {
+            let Some(NetworkEvent::ControlMessage {
+                from,
+                msg: Message::PointerMoveAbs { x, dx, .. },
+            }) = incoming.recv().await else { panic!("expected pending controller motion") };
+            assert_eq!(from, controller);
+            assert!(x > position);
+            position = x;
+            total_dx += dx;
+        }
+        assert_eq!((position, total_dx), (1_000, 1_000));
+        for (peer, message) in [(&controller, click), (&other_peer, other_motion), (&controller, next_motion)] {
+            let Some(NetworkEvent::ControlMessage { from, msg }) = incoming.recv().await else {
+                panic!("expected the next control message");
+            };
+            assert_eq!((&from, msg), (peer, message));
+        }
+        assert!(incoming.recv().await.is_none());
     }
 
     #[tokio::test]

@@ -2,8 +2,6 @@
 //! discovery, topology, input capture/injection, clipboard sync, and state events.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -13,14 +11,15 @@ use anyhow::Result;
 use mf_protocol::{
     BinaryChunk, BoundaryMode, ClusterTopology, DeviceId, DevicePlacement,
     DeviceTopology, EdgeMask, EdgeResistanceTracker, Message,
-    ModifierFlags, Monitor, OsKind, PeerCapabilities, PointerRoutingState, StepOutcome,
+    ModifierFlags, Monitor, OsKind, PeerCapabilities, PointerRoutingState, RoutingTopology,
+    StepOutcome,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::autostart;
 use crate::clipboard::platform::{new_platform_clipboard, ClipboardBackend, MemoryClipboard};
-use crate::clipboard::{build_chunks_for_bytes, ClipboardPayload, ClipboardSyncCoordinator, CHUNK_SIZE};
+use crate::clipboard::{build_chunks_for_bytes, ClipboardPayload, ClipboardSyncCoordinator, FileOffer, CHUNK_SIZE};
 use crate::config::{default_data_dir, AppConfig};
 use crate::discovery::{local_ip_addresses, DiscoveredPeer, DiscoveryService};
 use crate::input::headless::{new_headless_capture, HeadlessCaptureController, HeadlessInjector};
@@ -29,7 +28,7 @@ use crate::input::{
     remap_key_for_target, start_native_capture, CaptureController, HeldInputTracker, InputEvent,
     PermissionStatus, PlatformInjector,
 };
-use crate::network::{LocalAdvertiseState, NetworkEvent, NetworkManager, PeerInfo};
+use crate::network::{IncomingEvents, LocalAdvertiseState, NetworkEvent, NetworkManager, PeerInfo};
 use crate::security::{DeviceIdentity, PairingManager, PairingStatus, TrustedPeerStore};
 
 /// Selects real OS hardware backends vs virtual/headless backends for testing and `--echo` mode.
@@ -295,6 +294,16 @@ struct PendingPromptEntry {
     responder: oneshot::Sender<bool>,
 }
 
+enum OutboundClipboard {
+    Image(Vec<BinaryChunk>),
+    Files(Vec<(u32, PathBuf)>),
+}
+
+struct PendingClipboardOffer {
+    payload: Arc<OutboundClipboard>,
+    sent_at: Instant,
+}
+
 struct EngineState {
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
@@ -308,7 +317,8 @@ struct EngineState {
     active_controller: DeviceId,
     focused_device: DeviceId,
     remote_routing: Option<PointerRoutingState>,
-    routing_topology: Option<ClusterTopology>,
+    receiving_input: bool,
+    routing_topology: Option<RoutingTopology>,
     local_resistance: EdgeResistanceTracker,
     emergency_cooldown_until: Option<Instant>,
     remote_held: HeldInputTracker,
@@ -329,6 +339,7 @@ struct EngineState {
     capture_ctrl: Option<Arc<dyn CaptureController>>,
     injector: Option<Box<dyn PlatformInjector>>,
     clipboard_coord: Arc<Mutex<ClipboardSyncCoordinator>>,
+    clipboard_offers: HashMap<(DeviceId, u64), PendingClipboardOffer>,
     clipboard_backend: Arc<Mutex<Box<dyn ClipboardBackend>>>,
     events_tx: broadcast::Sender<EngineEvent>,
     started_at: Instant,
@@ -345,7 +356,8 @@ impl MoveFreelyEngine {
         let config_path = data_dir.join("config.toml");
 
         let mut cfg = match override_config {
-            Some(c) => {
+            Some(mut c) => {
+                c.normalize_input_settings();
                 c.save(&config_path)?;
                 c
             }
@@ -427,10 +439,11 @@ impl MoveFreelyEngine {
         }
 
         let shared_cfg = Arc::new(Mutex::new(cfg.clone()));
-        let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetworkEvent>();
+        let (net_tx, net_rx) = mpsc::unbounded_channel::<NetworkEvent>();
+        let mut incoming_events = IncomingEvents::new(net_rx);
         let capabilities = PeerCapabilities {
             can_capture: permissions.can_capture,
-            can_inject: permissions.can_inject,
+            can_inject: permissions.can_inject && cfg.sharing_enabled,
             clipboard_text: cfg.clipboard.enabled && cfg.clipboard.sync_text,
             clipboard_image: cfg.clipboard.enabled && cfg.clipboard.sync_images,
             clipboard_files: cfg.clipboard.enabled && cfg.clipboard.sync_files,
@@ -495,6 +508,7 @@ impl MoveFreelyEngine {
             active_controller: local_id.clone(),
             focused_device: local_id.clone(),
             remote_routing: None,
+            receiving_input: false,
             routing_topology: None,
             local_resistance: EdgeResistanceTracker::default(),
             emergency_cooldown_until: None,
@@ -510,6 +524,7 @@ impl MoveFreelyEngine {
             capture_ctrl,
             injector,
             clipboard_coord,
+            clipboard_offers: HashMap::new(),
             clipboard_backend,
             events_tx: events_tx.clone(),
             started_at: Instant::now(),
@@ -541,7 +556,7 @@ impl MoveFreelyEngine {
                         }
                         state.handle_command(cmd);
                     }
-                    Some(nev) = net_rx.recv() => {
+                    Some(nev) = incoming_events.recv() => {
                         state.handle_network_event(nev);
                     }
                     Ok(peers) = disc_rx.recv() => {
@@ -580,6 +595,9 @@ impl MoveFreelyEngine {
                             let _ = state.discovery.advertise(&name, port, pair_open);
                             state.reconnect_backoff.clear();
                         }
+                        state.clipboard_offers.retain(|_, offer| offer.sent_at.elapsed() < Duration::from_secs(10));
+                        state.clipboard_coord.lock().unwrap().expire_transfers();
+                        state.pending_prompts.retain(|_, prompt| !prompt.responder.is_closed());
                         state.trigger_auto_connect();
                     }
                 }
@@ -594,14 +612,11 @@ impl EngineState {
     fn snapshot(&self) -> ClusterSnapshot {
         let cfg = self.config.lock().unwrap().clone();
         let trusted = self.net.trust_store.list();
-        let connected = self.net.connected_peers();
-        let connected_map: HashMap<&DeviceId, &PeerInfo> =
-            connected.iter().map(|p| (&p.device_id, p)).collect();
 
         let peers: Vec<PeerView> = trusted
             .iter()
             .map(|tp| {
-                let live = connected_map.get(&tp.device_id).copied();
+                let live = self.connected_peers.get(&tp.device_id);
                 PeerView {
                     device_id: tp.device_id.clone(),
                     name: tp.name.clone(),
@@ -615,10 +630,7 @@ impl EngineState {
                         .map(|l| l.addr.to_string())
                         .or_else(|| tp.last_addrs.first().map(|a| a.to_string())),
                     monitors: live.map(|l| l.monitors.clone()).unwrap_or_default(),
-                    capabilities: self
-                        .connected_peers
-                        .get(&tp.device_id)
-                        .or(live)
+                    capabilities: live
                         .map(|peer| peer.capabilities.clone())
                         .unwrap_or_default(),
                 }
@@ -899,30 +911,31 @@ impl EngineState {
                 if !enabled {
                     self.emergency_release();
                 }
+                self.publish_capabilities();
                 self.emit_snapshot();
             }
             EngineCommand::UpdatePlacements {
                 placements,
                 boundary_mode,
             } => {
+                if self.remote_routing.is_some() {
+                    self.release_focus_to_local();
+                }
                 self.routing_topology = None;
                 {
                     let mut c = self.config.lock().unwrap();
-                    c.placements = placements.clone();
+                    c.placements = placements;
                     c.boundary_mode = boundary_mode;
                     let _ = c.save(&self.config_path);
                 }
-                self.net.broadcast_normal(&Message::LayoutSync {
-                    epoch: self.controller_epoch,
-                    placements,
-                    boundary_mode,
-                });
+                self.publish_layout(None);
                 self.emit_snapshot();
             }
-            EngineCommand::UpdateConfig(new_cfg) => {
+            EngineCommand::UpdateConfig(mut new_cfg) => {
+                new_cfg.normalize_input_settings();
                 self.routing_topology = None;
-                let old_startup = self.config.lock().unwrap().launch_on_startup;
-                if new_cfg.launch_on_startup != old_startup {
+                let old_config = self.config.lock().unwrap().clone();
+                if new_cfg.launch_on_startup != old_config.launch_on_startup {
                     if let Err(e) = autostart::set_launch_on_startup(new_cfg.launch_on_startup) {
                         self.notify("error", format!("Failed updating startup setting: {e}"));
                     }
@@ -932,21 +945,28 @@ impl EngineState {
                     *c = new_cfg.clone();
                     let _ = c.save(&self.config_path);
                 }
-                let caps = PeerCapabilities {
-                    can_capture: self.permissions.can_capture,
-                    can_inject: self.permissions.can_inject,
-                    clipboard_text: new_cfg.clipboard.enabled && new_cfg.clipboard.sync_text,
-                    clipboard_image: new_cfg.clipboard.enabled && new_cfg.clipboard.sync_images,
-                    clipboard_files: new_cfg.clipboard.enabled && new_cfg.clipboard.sync_files,
-                    wayland_session: self.permissions.session_type == "wayland",
-                    status_note: self.permissions.action_hint.clone(),
-                };
-                self.net.update_local_state(|s| {
-                    s.name = new_cfg.device_name.clone();
-                    s.capabilities = caps.clone();
-                });
-                self.net
-                    .broadcast_normal(&Message::CapabilitiesUpdated { capabilities: caps });
+                if !new_cfg.sharing_enabled {
+                    self.emergency_release();
+                } else if (old_config.mouse_sharing && !new_cfg.mouse_sharing)
+                    || (old_config.keyboard_sharing && !new_cfg.keyboard_sharing)
+                {
+                    if self.remote_routing.is_some() {
+                        self.release_focus_to_local();
+                    }
+                    if let Some(inj) = self.injector.as_mut() {
+                        let _ = inj.release_all();
+                    }
+                }
+                if old_config.clipboard != new_cfg.clipboard {
+                    self.clipboard_offers.clear();
+                    self.clipboard_coord.lock().unwrap().cancel_transfers();
+                }
+                if old_config.device_name != new_cfg.device_name {
+                    let pairing = self.net.pairing.current_pin().is_some();
+                    let _ = self.discovery.advertise(&new_cfg.device_name, self.actual_listen_port, pairing);
+                }
+                self.net.update_local_state(|s| s.name = new_cfg.device_name.clone());
+                self.publish_capabilities();
                 self.emit_snapshot();
             }
             EngineCommand::ClearClipboardCache => {
@@ -980,19 +1000,20 @@ impl EngineState {
                 self.routing_topology = None;
                 let pid = info.device_id.clone();
                 self.ensure_placement_for(&pid, &info.monitors);
-                if let Some((r_epoch, r_ctrl)) = &info.active_controller {
-                    if (*r_epoch, r_ctrl.clone()) > (self.controller_epoch, self.active_controller.clone()) {
-                        self.controller_epoch = *r_epoch;
-                        self.active_controller = r_ctrl.clone();
-                        self.focused_device = r_ctrl.clone();
-                        self.release_local_grab();
+                let advertised_controller = info.active_controller.clone();
+                self.connected_peers.insert(pid.clone(), info);
+                if let Some((epoch, controller)) = advertised_controller {
+                    // A connection may advertise its own ownership, never ownership
+                    // on behalf of another host.
+                    if controller == pid {
+                        self.accept_controller(&pid, epoch, controller);
                     }
                 }
-                // Check if preferred_controller matches newly joined peer
                 let preferred = self.config.lock().unwrap().preferred_controller.clone();
                 if preferred.as_ref() == Some(&pid) && self.active_controller != pid {
                     self.switch_controller_to(pid.clone());
-                } else if self.active_controller == self.local_id {
+                }
+                if self.active_controller == self.local_id {
                     self.net.send_high(
                         &pid,
                         Message::ControllerAck {
@@ -1000,34 +1021,22 @@ impl EngineState {
                             controller_id: self.local_id.clone(),
                         },
                     );
-                    let cfg = self.config.lock().unwrap();
-                    self.net.send_normal(
-                        &pid,
-                        Message::LayoutSync {
-                            epoch: self.controller_epoch,
-                            placements: cfg.placements.clone(),
-                            boundary_mode: cfg.boundary_mode,
-                        },
-                    );
+                    self.publish_layout(Some(&pid));
                 }
-                self.connected_peers.insert(pid, info);
                 self.emit_snapshot();
             }
             NetworkEvent::PeerDisconnected { device_id, reason } => {
                 self.routing_topology = None;
                 self.connected_peers.remove(&device_id);
-                if self.focused_device == device_id {
+                self.clipboard_offers.retain(|(peer, _), _| peer != &device_id);
+                self.clipboard_coord.lock().unwrap().remove_peer_transfers(&device_id);
+                if self.active_controller == self.local_id && self.focused_device == device_id {
                     tracing::warn!(%device_id, %reason, "focused peer disconnected — returning control to local");
                     self.release_focus_to_local();
                 }
                 if self.active_controller == device_id {
                     // Reclaim controller locally if active controller went offline.
-                    self.controller_epoch += 1;
-                    self.active_controller = self.local_id.clone();
-                    self.focused_device = self.local_id.clone();
-                    if let Some(inj) = self.injector.as_mut() {
-                        let _ = inj.release_all();
-                    }
+                    self.switch_controller_to(self.local_id.clone());
                 }
                 self.emit_snapshot();
             }
@@ -1071,6 +1080,11 @@ impl EngineState {
     }
 
     fn handle_control_message(&mut self, from: DeviceId, msg: Message) {
+        if !self.connected_peers.contains_key(&from)
+            || !self.net.trust_store.is_trusted_and_enabled(&from)
+        {
+            return;
+        }
         match msg {
             Message::MonitorsUpdated { monitors } => {
                 self.routing_topology = None;
@@ -1095,7 +1109,7 @@ impl EngineState {
                 placements,
                 boundary_mode,
             } => {
-                if epoch >= self.controller_epoch {
+                if from == self.active_controller && epoch == self.controller_epoch {
                     self.routing_topology = None;
                     let mut c = self.config.lock().unwrap();
                     c.placements = placements;
@@ -1105,71 +1119,49 @@ impl EngineState {
                     self.emit_snapshot();
                 }
             }
-            Message::ClaimController {
-                epoch,
-                controller_id,
+            Message::ClaimController { epoch, controller_id } => {
+                self.accept_controller(&from, epoch, controller_id);
             }
-            | Message::ControllerAck {
-                epoch,
-                controller_id,
-            } => {
-                let allow_remote = self.config.lock().unwrap().allow_remote_claim_controller;
-                if !allow_remote && controller_id != self.local_id {
-                    self.controller_epoch = epoch.max(self.controller_epoch) + 1;
-                    self.active_controller = self.local_id.clone();
-                    self.net.broadcast_high(&Message::ControllerAck {
-                        epoch: self.controller_epoch,
-                        controller_id: self.local_id.clone(),
-                    });
-                    return;
-                }
-                if (epoch, controller_id.clone())
-                    > (self.controller_epoch, self.active_controller.clone())
-                {
-                    if self.active_controller == self.local_id && controller_id != self.local_id {
-                        self.release_focus_to_local();
-                    }
-                    self.controller_epoch = epoch;
-                    self.active_controller = controller_id.clone();
-                    self.focused_device = controller_id.clone();
-                    self.net.update_local_state(|s| {
-                        s.active_controller = Some((epoch, controller_id.clone()));
-                    });
-                    if let Some(inj) = self.injector.as_mut() {
-                        let _ = inj.release_all();
-                    }
-                    self.emit_snapshot();
+            Message::ControllerAck { epoch, controller_id } => {
+                if from == controller_id {
+                    self.accept_controller(&from, epoch, controller_id);
                 }
             }
-            Message::FocusChange {
-                epoch,
-                controller_id,
-                target_device,
-            } => {
-                if (epoch, controller_id.clone())
-                    >= (self.controller_epoch, self.active_controller.clone())
+            Message::FocusChange { epoch, controller_id, target_device } => {
+                if self.is_remote_controller(&from)
+                    && from == controller_id
+                    && epoch == self.controller_epoch
                 {
-                    self.controller_epoch = epoch;
-                    self.active_controller = controller_id;
+                    if target_device != self.local_id {
+                        self.stop_receiving_input();
+                    }
                     self.focused_device = target_device;
                     self.emit_snapshot();
                 }
             }
-            // Input injection from the active controller!
             Message::Enter { x, y } => {
-                if from != self.active_controller || self.active_controller == self.local_id {
-                    // Reject input from a non-controller peer to prevent competing controllers.
+                if !self.is_remote_controller(&from) {
+                    return;
+                }
+                let (enabled, mouse_sharing) = {
+                    let cfg = self.config.lock().unwrap();
+                    (cfg.sharing_enabled, cfg.mouse_sharing)
+                };
+                if !enabled {
                     return;
                 }
                 self.focused_device = self.local_id.clone();
-                if let Some(inj) = self.injector.as_mut() {
-                    let _ = inj.warp_cursor(x, y);
+                self.receiving_input = true;
+                if mouse_sharing {
+                    if let Some(inj) = self.injector.as_mut() {
+                        let _ = inj.warp_cursor(x, y);
+                    }
                 }
                 self.emit_snapshot();
             }
             Message::Leave | Message::ReleaseAllInput => {
-                if let Some(inj) = self.injector.as_mut() {
-                    let _ = inj.release_all();
+                if self.is_remote_controller(&from) {
+                    self.stop_receiving_input();
                 }
             }
             Message::PointerMoveAbs { x, y, dx, dy } => {
@@ -1197,7 +1189,7 @@ impl EngineState {
                 }
             }
             Message::Scroll { dx, dy, continuous } => {
-                if !self.receives_remote_mouse(&from) {
+                if !self.receives_remote_mouse(&from) || !dx.is_finite() || !dy.is_finite() {
                     return;
                 }
                 if let Some(inj) = self.injector.as_mut() {
@@ -1210,12 +1202,11 @@ impl EngineState {
                 text,
                 modifiers,
             } => {
-                if from != self.active_controller
-                    || self.focused_device != self.local_id
-                    || !self.config.lock().unwrap().keyboard_sharing
-                {
+                let cfg = self.config.lock().unwrap();
+                if !self.receives_remote_input(&from) || !cfg.sharing_enabled || !cfg.keyboard_sharing {
                     return;
                 }
+                drop(cfg);
                 if let Some(inj) = self.injector.as_mut() {
                     let _ = inj.inject_key(key, pressed, text.as_deref(), modifiers);
                 }
@@ -1243,6 +1234,9 @@ impl EngineState {
                 html,
                 rtf,
             } => {
+                if origin != from {
+                    return;
+                }
                 let clip_cfg = self.config.lock().unwrap().clipboard.clone();
                 let maybe_payload = self.clipboard_coord.lock().unwrap().on_remote_text(
                     seq, origin, sha256, plain, html, rtf, &clip_cfg,
@@ -1262,6 +1256,9 @@ impl EngineState {
                 width,
                 height,
             } => {
+                if origin != from {
+                    return;
+                }
                 let clip_cfg = self.config.lock().unwrap().clipboard.clone();
                 let accepted = self
                     .clipboard_coord
@@ -1298,6 +1295,9 @@ impl EngineState {
                 total_bytes,
                 entries,
             } => {
+                if origin != from {
+                    return;
+                }
                 let clip_cfg = self.config.lock().unwrap().clipboard.clone();
                 let res = self.clipboard_coord.lock().unwrap().on_remote_files_offer(
                     transfer_id,
@@ -1309,8 +1309,15 @@ impl EngineState {
                     &clip_cfg,
                 );
                 let (accepted, reason) = match res {
-                    Ok(true) => (true, None),
-                    Ok(false) => (false, Some("rejected by policy".into())),
+                    Ok(FileOffer::AwaitingChunks) => (true, None),
+                    Ok(FileOffer::Complete(payload)) => {
+                        self.net.send_normal(&from, Message::TransferAck {
+                            transfer_id, accepted: true, reason: None,
+                        });
+                        self.complete_clipboard_transfer(&from, transfer_id, &payload);
+                        return;
+                    }
+                    Ok(FileOffer::Rejected) => (false, Some("rejected by clipboard policy or stale".into())),
                     Err(e) => (false, Some(e.to_string())),
                 };
                 self.net.send_normal(
@@ -1322,46 +1329,144 @@ impl EngineState {
                     },
                 );
             }
+            Message::TransferAck { transfer_id, accepted, .. } => {
+                let Some(offer) = self.clipboard_offers.remove(&(from.clone(), transfer_id)) else {
+                    return;
+                };
+                if !accepted || offer.sent_at.elapsed() >= Duration::from_secs(10) {
+                    return;
+                }
+                let net = self.net.clone();
+                tokio::spawn(async move {
+                    let result = match offer.payload.as_ref() {
+                        OutboundClipboard::Image(chunks) => {
+                            stream_image_to_peer(&net, &from, chunks).await
+                        }
+                        OutboundClipboard::Files(sources) => {
+                            stream_files_to_peer(&net, &from, transfer_id, sources).await
+                        }
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%error, transfer_id, "clipboard transfer interrupted");
+                    }
+                });
+            }
+            Message::TransferComplete { transfer_id, ok: false, error } => {
+                tracing::debug!(peer = %from.short(), transfer_id, ?error, "peer could not install clipboard transfer");
+            }
             _ => {}
         }
     }
 
     fn handle_data_chunk(&mut self, from: DeviceId, chunk: BinaryChunk) {
+        if !self.connected_peers.contains_key(&from)
+            || !self.net.trust_store.is_trusted_and_enabled(&from)
+        {
+            return;
+        }
         let tid = chunk.transfer_id;
-        let res = self.clipboard_coord.lock().unwrap().on_data_chunk(chunk);
+        let res = self.clipboard_coord.lock().unwrap().on_data_chunk(from.clone(), chunk);
         match res {
-            Ok(Some(payload)) => {
-                if let Err(e) = self.clipboard_backend.lock().unwrap().write_snapshot(&payload) {
-                    tracing::warn!(error = %e, "failed writing transferred clipboard payload");
-                }
-                self.net.send_normal(
-                    &from,
-                    Message::TransferComplete {
-                        transfer_id: tid,
-                        ok: true,
-                        error: None,
-                    },
-                );
-            }
+            Ok(Some(payload)) => self.complete_clipboard_transfer(&from, tid, &payload),
             Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, transfer_id = tid, "clipboard transfer failed");
-                self.net.send_normal(
-                    &from,
-                    Message::TransferComplete {
-                        transfer_id: tid,
-                        ok: false,
-                        error: Some(e.to_string()),
-                    },
-                );
+            Err(e) => self.send_transfer_result(&from, tid, Err(e)),
+        }
+    }
+
+    fn complete_clipboard_transfer(&self, from: &DeviceId, transfer_id: u64, payload: &ClipboardPayload) {
+        let result = self.clipboard_backend.lock().unwrap().write_snapshot(payload);
+        if matches!(payload, ClipboardPayload::Files { .. }) {
+            self.clipboard_coord.lock().unwrap().finish_staged_files(result.is_ok());
+        }
+        self.send_transfer_result(from, transfer_id, result);
+    }
+
+    fn send_transfer_result(&self, from: &DeviceId, transfer_id: u64, result: Result<()>) {
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, transfer_id, "clipboard transfer failed");
+        }
+        self.net.send_normal(from, Message::TransferComplete {
+            transfer_id,
+            ok: result.is_ok(),
+            error: result.err().map(|e| e.to_string()),
+        });
+    }
+
+    fn publish_capabilities(&self) {
+        let cfg = self.config.lock().unwrap();
+        let capabilities = PeerCapabilities {
+            can_capture: self.permissions.can_capture,
+            can_inject: self.permissions.can_inject && cfg.sharing_enabled,
+            clipboard_text: cfg.clipboard.enabled && cfg.clipboard.sync_text,
+            clipboard_image: cfg.clipboard.enabled && cfg.clipboard.sync_images,
+            clipboard_files: cfg.clipboard.enabled && cfg.clipboard.sync_files,
+            wayland_session: self.permissions.session_type == "wayland",
+            status_note: self.permissions.action_hint.clone(),
+        };
+        self.net.update_local_state(|state| state.capabilities = capabilities.clone());
+        self.net.broadcast_high(&Message::CapabilitiesUpdated { capabilities });
+    }
+
+    fn publish_layout(&self, peer: Option<&DeviceId>) {
+        if self.active_controller != self.local_id {
+            return;
+        }
+        let cfg = self.config.lock().unwrap();
+        let layout = Message::LayoutSync {
+            epoch: self.controller_epoch,
+            placements: cfg.placements.clone(),
+            boundary_mode: cfg.boundary_mode,
+        };
+        match peer {
+            Some(id) => { self.net.send_high(id, layout); }
+            None => self.net.broadcast_high(&layout),
+        }
+    }
+
+    fn accept_controller(&mut self, from: &DeviceId, epoch: u64, controller: DeviceId) {
+        if from != &controller && from != &self.active_controller
+            || (controller != self.local_id && !self.connected_peers.contains_key(&controller))
+            || !self.config.lock().unwrap().allow_remote_claim_controller
+            || (epoch, &controller) <= (self.controller_epoch, &self.active_controller)
+            || epoch == u64::MAX
+        {
+            return;
+        }
+        self.apply_controller(epoch, controller);
+        self.publish_layout(None);
+        self.emit_snapshot();
+    }
+
+    fn apply_controller(&mut self, epoch: u64, controller: DeviceId) {
+        if self.remote_routing.is_some() {
+            self.release_focus_to_local();
+        }
+        self.stop_receiving_input();
+        self.controller_epoch = epoch;
+        self.active_controller = controller.clone();
+        self.focused_device = controller.clone();
+        self.net.update_local_state(|s| s.active_controller = Some((epoch, controller)));
+    }
+
+    fn is_remote_controller(&self, from: &DeviceId) -> bool {
+        from == &self.active_controller && from != &self.local_id
+    }
+
+    fn stop_receiving_input(&mut self) {
+        if std::mem::take(&mut self.receiving_input) {
+            if let Some(inj) = self.injector.as_mut() {
+                let _ = inj.release_all();
             }
         }
     }
 
+    fn receives_remote_input(&self, from: &DeviceId) -> bool {
+        self.receiving_input && self.is_remote_controller(from) && self.focused_device == self.local_id
+    }
+
     fn receives_remote_mouse(&self, from: &DeviceId) -> bool {
-        from == &self.active_controller
-            && self.focused_device == self.local_id
-            && self.config.lock().unwrap().mouse_sharing
+        let cfg = self.config.lock().unwrap();
+        self.receives_remote_input(from) && cfg.sharing_enabled && cfg.mouse_sharing
     }
 
     fn handle_input_event(&mut self, ev: InputEvent) {
@@ -1463,7 +1568,7 @@ impl EngineState {
                         .is_some_and(|peer| peer.capabilities.can_inject);
                 }
             }
-            self.routing_topology = Some(topo);
+            self.routing_topology = Some(topo.prepare_pointer_routing());
         }
         let now_ms = self.started_at.elapsed().as_millis() as u64;
 
@@ -1569,17 +1674,13 @@ impl EngineState {
                 }
             }
             InputEvent::Scroll { dx, dy, continuous } => {
-                if mouse_sharing {
+                if mouse_sharing && dx.is_finite() && dy.is_finite() {
                     let sign = if invert_scroll { -1.0 } else { 1.0 };
                     let speed = scroll_speed.clamp(0.1, 5.0) * sign;
-                    self.net.send_high(
-                        target,
-                        Message::Scroll {
-                            dx: dx * speed,
-                            dy: dy * speed,
-                            continuous,
-                        },
-                    );
+                    let (dx, dy) = (dx * speed, dy * speed);
+                    if dx.is_finite() && dy.is_finite() {
+                        self.net.send_high(target, Message::Scroll { dx, dy, continuous });
+                    }
                 }
             }
             InputEvent::Key {
@@ -1631,7 +1732,9 @@ impl EngineState {
         canvas_x: f64,
         canvas_y: f64,
     ) {
-        if !self.permissions.can_capture || !self.can_route_to(&target) {
+        if !self.config.lock().unwrap().sharing_enabled
+            || !self.permissions.can_capture || !self.can_route_to(&target)
+        {
             return;
         }
         let Some(ctrl) = &self.capture_ctrl else {
@@ -1711,42 +1814,40 @@ impl EngineState {
     }
 
     fn switch_controller_to(&mut self, new_controller: DeviceId) {
-        if new_controller != self.local_id && !self.net.is_connected(&new_controller) {
-            return;
+        if new_controller != self.local_id {
+            if new_controller == self.active_controller || !self.net.is_connected(&new_controller)
+                || !self.connected_peers.contains_key(&new_controller)
+            {
+                return;
+            }
+            if self.active_controller != self.local_id {
+                // Establish our ownership before delegating it to another device.
+                self.switch_controller_to(self.local_id.clone());
+            }
         }
-        if self.focused_device != self.local_id {
-            let old = self.focused_device.clone();
-            self.release_remote_held_on(&old);
-            self.net.send_high(&old, Message::Leave);
-        }
-        self.release_local_grab();
-        self.controller_epoch += 1;
-        self.active_controller = new_controller.clone();
-        self.focused_device = new_controller.clone();
-        self.remote_routing = None;
-        self.net.update_local_state(|s| {
-            s.active_controller = Some((self.controller_epoch, new_controller.clone()));
-        });
-        self.net.broadcast_high(&Message::ClaimController {
-            epoch: self.controller_epoch,
-            controller_id: new_controller,
-        });
+        let epoch = self.controller_epoch.saturating_add(1);
+        self.apply_controller(epoch, new_controller.clone());
+        self.net.broadcast_high(&Message::ClaimController { epoch, controller_id: new_controller });
+        self.publish_layout(None);
     }
 
     fn release_focus_to_local(&mut self) {
-        if self.focused_device != self.local_id {
+        if self.remote_routing.is_some() && self.focused_device != self.local_id {
             let old = self.focused_device.clone();
             self.release_remote_held_on(&old);
             self.net.send_high(&old, Message::Leave);
         }
+        self.stop_receiving_input();
         self.focused_device = self.local_id.clone();
         self.remote_routing = None;
         self.release_local_grab();
-        self.net.broadcast_high(&Message::FocusChange {
-            epoch: self.controller_epoch,
-            controller_id: self.active_controller.clone(),
-            target_device: self.local_id.clone(),
-        });
+        if self.active_controller == self.local_id {
+            self.net.broadcast_high(&Message::FocusChange {
+                epoch: self.controller_epoch,
+                controller_id: self.local_id.clone(),
+                target_device: self.local_id.clone(),
+            });
+        }
     }
 
     fn release_local_grab(&self) {
@@ -1778,18 +1879,13 @@ impl EngineState {
     fn emergency_release(&mut self) {
         self.emergency_cooldown_until = Some(Instant::now() + Duration::from_millis(1000));
         self.local_resistance.reset();
-        if self.focused_device != self.local_id {
-            let old = self.focused_device.clone();
-            self.release_remote_held_on(&old);
-            self.net.send_high(&old, Message::Leave);
+        let was_receiving = self.receiving_input;
+        self.release_focus_to_local();
+        if !was_receiving {
+            if let Some(inj) = self.injector.as_mut() {
+                let _ = inj.release_all();
+            }
         }
-        self.net.broadcast_high(&Message::ReleaseAllInput);
-        if let Some(inj) = self.injector.as_mut() {
-            let _ = inj.release_all();
-        }
-        self.focused_device = self.local_id.clone();
-        self.remote_routing = None;
-        self.release_local_grab();
     }
 
     fn poll_local_clipboard(&mut self, last_token: &mut Option<u64>, tick_count: u32) {
@@ -1850,19 +1946,7 @@ impl EngineState {
                     height,
                 };
                 let chunks = build_chunks_for_bytes(transfer_id, &png_bytes);
-                let peer_ids: Vec<DeviceId> = self.connected_peers.keys().cloned().collect();
-                for pid in peer_ids {
-                    self.net.send_normal(&pid, offer.clone());
-                    let net = self.net.clone();
-                    let chunks_cloned = chunks.clone();
-                    tokio::spawn(async move {
-                        for ch in chunks_cloned {
-                            if net.send_data_chunk(&pid, ch).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
+                self.offer_clipboard(transfer_id, &offer, OutboundClipboard::Image(chunks));
             }
             ClipboardPayload::Files { paths } => {
                 let prepared = self
@@ -1876,16 +1960,25 @@ impl EngineState {
                 let Message::ClipboardFilesOffer { transfer_id, .. } = &offer else {
                     return;
                 };
-                let tid = *transfer_id;
-                let peer_ids: Vec<DeviceId> = self.connected_peers.keys().cloned().collect();
-                for pid in peer_ids {
-                    self.net.send_normal(&pid, offer.clone());
-                    let net = self.net.clone();
-                    let sources_cloned = sources.clone();
-                    tokio::spawn(async move {
-                        stream_files_to_peer(&net, &pid, tid, &sources_cloned).await;
-                    });
-                }
+                self.offer_clipboard(*transfer_id, &offer, OutboundClipboard::Files(sources));
+            }
+        }
+    }
+
+    fn offer_clipboard(&mut self, transfer_id: u64, offer: &Message, payload: OutboundClipboard) {
+        let payload = Arc::new(payload);
+        let sent_at = Instant::now();
+        for (id, peer) in &self.connected_peers {
+            let supported = match payload.as_ref() {
+                OutboundClipboard::Image(_) => peer.capabilities.clipboard_image,
+                OutboundClipboard::Files(_) => peer.capabilities.clipboard_files,
+            };
+            if supported && self.net.send_normal(id, offer.clone()) {
+                self.clipboard_offers.retain(|(peer, _), _| peer != id);
+                self.clipboard_offers.insert(
+                    (id.clone(), transfer_id),
+                    PendingClipboardOffer { payload: payload.clone(), sent_at },
+                );
             }
         }
     }
@@ -1949,66 +2042,45 @@ impl EngineState {
     }
 }
 
+async fn stream_image_to_peer(net: &NetworkManager, peer: &DeviceId, chunks: &[BinaryChunk]) -> Result<()> {
+    for chunk in chunks {
+        net.send_data_chunk(peer, chunk.clone()).await?;
+    }
+    Ok(())
+}
+
 async fn stream_files_to_peer(
     net: &NetworkManager,
     peer_id: &DeviceId,
     transfer_id: u64,
     sources: &[(u32, PathBuf)],
-) {
-    let total_files = sources.len();
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
     for (pos, (file_index, path)) in sources.iter().enumerate() {
-        let is_last_file = pos + 1 == total_files;
-        let Ok(mut f) = File::open(path) else {
-            return;
-        };
-        let mut offset: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        let is_last_file = pos + 1 == sources.len();
+        let mut file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        let mut offset = 0u64;
         loop {
-            let n = match f.read(&mut buf) {
-                Ok(n) => n,
-                Err(_) => return,
-            };
-            if n == 0 {
-                if offset == 0 && is_last_file {
-                    let _ = net
-                        .send_data_chunk(
-                            peer_id,
-                            BinaryChunk {
-                                transfer_id,
-                                file_index: *file_index,
-                                offset: 0,
-                                is_last: true,
-                                data: Vec::new(),
-                            },
-                        )
-                        .await;
-                }
+            let remaining = (size - offset).min(CHUNK_SIZE as u64) as usize;
+            file.read_exact(&mut buf[..remaining]).await?;
+            let is_last_chunk = offset + remaining as u64 == size;
+            net.send_data_chunk(peer_id, BinaryChunk {
+                transfer_id,
+                file_index: *file_index,
+                offset,
+                is_last: is_last_file && is_last_chunk,
+                data: buf[..remaining].to_vec(),
+            }).await?;
+            offset += remaining as u64;
+            if is_last_chunk {
                 break;
             }
-            // Peek ahead by reading or detecting EOF via file len
-            let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            let next_offset = offset + n as u64;
-            let at_eof = next_offset >= file_len;
-            let is_last = is_last_file && at_eof;
-            if net
-                .send_data_chunk(
-                    peer_id,
-                    BinaryChunk {
-                        transfer_id,
-                        file_index: *file_index,
-                        offset,
-                        is_last,
-                        data: buf[..n].to_vec(),
-                    },
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            offset = next_offset;
         }
     }
+    Ok(())
 }
 
 struct SharedMemoryClipboardAdapter(Arc<Mutex<MemoryClipboard>>);

@@ -177,13 +177,23 @@ impl AppConfig {
         if path.exists() {
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("reading config {}", path.display()))?;
-            let cfg: AppConfig = toml::from_str(&raw)
+            let mut cfg: AppConfig = toml::from_str(&raw)
                 .with_context(|| format!("parsing config {}", path.display()))?;
+            cfg.normalize_input_settings();
             Ok(cfg)
         } else {
             let cfg = Self::default();
             cfg.save(path)?;
             Ok(cfg)
+        }
+    }
+
+    pub(crate) fn normalize_input_settings(&mut self) {
+        if !self.scroll_speed.is_finite() {
+            self.scroll_speed = 1.0;
+        }
+        if !self.sensitivity.pointer_sensitivity.is_finite() {
+            self.sensitivity.pointer_sensitivity = 1.0;
         }
     }
 

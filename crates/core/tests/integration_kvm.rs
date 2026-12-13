@@ -538,3 +538,102 @@ async fn losing_cursor_isolation_ends_the_handoff_and_clears_held_input() {
     let _ = fs::remove_dir_all(controller_dir);
     let _ = fs::remove_dir_all(receiver_dir);
 }
+
+#[tokio::test]
+async fn initial_handoff_routes_pointer_buttons_and_keys_until_receiver_pauses() {
+    let (a, a_io, a_dir, a_addr) = start_node("initial-input-a", vec![]).await;
+    let (b, b_io, b_dir, b_addr) = start_node("initial-input-b", vec![]).await;
+    let (controller, controller_io, receiver, receiver_io, receiver_addr) =
+        if a.local_id > b.local_id {
+            (&a, &a_io, &b, &b_io, b_addr)
+        } else {
+            (&b, &b_io, &a, &a_io, a_addr)
+        };
+    pair_and_connect(controller, receiver, receiver_addr).await;
+
+    controller.focus_device(receiver.local_id.clone());
+    assert!(controller.snapshot().await.unwrap().is_grabbing);
+    let send_input = || {
+        for event in [
+            InputEvent::RemotePointerDelta { dx: 9, dy: 5 },
+            InputEvent::MouseButton { button: Button::Left, pressed: true },
+            InputEvent::Key {
+                key: KeyCode::KeyA,
+                pressed: true,
+                text: Some("a".into()),
+                modifiers: ModifierFlags::default(),
+            },
+        ] {
+            controller_io.capture_tx.send(event).unwrap();
+        }
+    };
+    send_input();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let events = receiver_io.injector.snapshot();
+            if events.iter().any(|event| matches!(event, RecordedInjection::Key { key: KeyCode::KeyA, pressed: true, .. })) {
+                assert!(events.iter().any(|event| matches!(event, RecordedInjection::PointerAbs { .. })));
+                assert!(events.iter().any(|event| matches!(event, RecordedInjection::Button { button: Button::Left, pressed: true })));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("input should arrive on the newly connected receiver");
+
+    receiver.set_sharing_enabled(false);
+    assert!(!receiver.snapshot().await.unwrap().sharing_enabled);
+    let pause_boundary = receiver_io.injector.snapshot().len();
+    send_input();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while controller.snapshot().await.unwrap().is_grabbing {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("pausing the receiver should end remote cursor capture");
+    controller.focus_device(receiver.local_id.clone());
+    assert!(!controller.snapshot().await.unwrap().is_grabbing);
+    assert_eq!(receiver_io.injector.snapshot().len(), pause_boundary);
+
+    receiver.set_sharing_enabled(true);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !controller.snapshot().await.unwrap().peers.iter().any(|peer| {
+            peer.device_id == receiver.local_id && peer.capabilities.can_inject
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("controller should see sharing resume");
+    controller.focus_device(receiver.local_id.clone());
+    assert!(controller.snapshot().await.unwrap().is_grabbing);
+
+    a.shutdown();
+    b.shutdown();
+    let _ = fs::remove_dir_all(a_dir);
+    let _ = fs::remove_dir_all(b_dir);
+}
+
+#[tokio::test]
+async fn directory_only_clipboard_offer_is_delivered_without_chunks() {
+    let (sender, sender_io, sender_dir, _) = start_node("empty-folder-sender", vec![]).await;
+    let (receiver, receiver_io, receiver_dir, addr) = start_node("empty-folder-receiver", vec![]).await;
+    pair_and_connect(&sender, &receiver, addr).await;
+
+    let empty = sender_dir.join("EmptyFolder");
+    fs::create_dir(&empty).unwrap();
+    sender_io.clipboard.lock().unwrap().set_simulated(ClipboardPayload::Files { paths: vec![empty] });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(ClipboardPayload::Files { paths }) = receiver_io.clipboard.lock().unwrap().current() {
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths[0].file_name().unwrap(), "EmptyFolder");
+                assert_eq!(fs::read_dir(&paths[0]).unwrap().count(), 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("directory-only payload should reach the receiver");
+
+    sender.shutdown();
+    receiver.shutdown();
+    let _ = fs::remove_dir_all(sender_dir);
+    let _ = fs::remove_dir_all(receiver_dir);
+}

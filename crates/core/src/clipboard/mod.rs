@@ -3,11 +3,12 @@
 
 pub mod platform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use mf_protocol::{
@@ -91,18 +92,15 @@ pub struct ClipboardSyncCoordinator {
     last_local_hash: Option<[u8; 32]>,
     last_injected_hash: Option<[u8; 32]>,
     staging_root: PathBuf,
-    active_staging_dirs: Vec<PathBuf>,
+    active_staging_dirs: Vec<StagingDirectory>,
     next_transfer_id: u64,
-    inbound_transfers: HashMap<u64, InboundTransfer>,
+    inbound_transfers: HashMap<(DeviceId, u64), InboundTransfer>,
 }
 
 struct InboundTransfer {
     seq: u64,
-    origin: DeviceId,
-    expected_sha256: [u8; 32],
+    last_activity: Instant,
     kind: InboundKind,
-    received_bytes: u64,
-    max_bytes: u64,
 }
 
 enum InboundKind {
@@ -110,16 +108,39 @@ enum InboundKind {
         width: u32,
         height: u32,
         total_bytes: u64,
+        sha256: [u8; 32],
         buf: Vec<u8>,
     },
-    Files {
-        staging_dir: PathBuf,
-        entries: Vec<SharedFileEntry>,
-        #[allow(dead_code)]
-        total_bytes: u64,
-        open_file: Option<(u32, File, DigestCtx)>,
-        completed_hashes: HashMap<u32, [u8; 32]>,
-    },
+    Files(FileBundle),
+}
+
+struct FileBundle {
+    // Drop closes the file before removing its directory on Windows.
+    current: Option<IncomingFile>,
+    staging: StagingDirectory,
+    entries: Vec<SharedFileEntry>,
+    next_index: usize,
+}
+
+struct StagingDirectory(PathBuf);
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct IncomingFile {
+    index: usize,
+    file: File,
+    digest: DigestCtx,
+    received: u64,
+}
+
+pub enum FileOffer {
+    Rejected,
+    AwaitingChunks,
+    Complete(ClipboardPayload),
 }
 
 impl ClipboardSyncCoordinator {
@@ -236,16 +257,7 @@ impl ClipboardSyncCoordinator {
             anyhow::bail!("no transferable files in clipboard");
         }
 
-        let mut bundle_ctx = DigestCtx::new(&SHA256);
-        for e in &entries {
-            bundle_ctx.update(e.rel_path.as_bytes());
-            bundle_ctx.update(&e.size.to_be_bytes());
-            bundle_ctx.update(&[u8::from(e.is_dir)]);
-            bundle_ctx.update(&e.sha256);
-        }
-        let d = bundle_ctx.finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(d.as_ref());
+        let sha256 = bundle_hash(&entries);
 
         let transfer_id = self.alloc_transfer_id();
         let msg = Message::ClipboardFilesOffer {
@@ -282,20 +294,19 @@ impl ClipboardSyncCoordinator {
             tracing::warn!(total, max_bytes, "dropped oversized remote clipboard text");
             return None;
         }
-        if !self.accept_version(seq, &origin) {
-            return None;
-        }
-        let payload = ClipboardPayload::Text {
-            plain,
-            html: if cfg.sync_rich_text { html } else { None },
-            rtf: if cfg.sync_rich_text { rtf } else { None },
-        };
-        let computed = payload.content_hash();
-        if computed != sha256 {
+        let mut payload = ClipboardPayload::Text { plain, html, rtf };
+        if payload.content_hash() != sha256 {
             tracing::warn!("remote clipboard text checksum mismatch; ignoring");
             return None;
         }
-        if self.last_local_hash == Some(computed) {
+        if !cfg.sync_rich_text {
+            if let ClipboardPayload::Text { html, rtf, .. } = &mut payload {
+                *html = None;
+                *rtf = None;
+            }
+        }
+        let computed = payload.content_hash();
+        if !self.accept_version(seq, &origin) || self.last_local_hash == Some(computed) {
             return None;
         }
         self.last_injected_hash = Some(computed);
@@ -321,24 +332,20 @@ impl ClipboardSyncCoordinator {
         if total_bytes == 0 || total_bytes > max_bytes {
             return false;
         }
-        if !self.accept_version(seq, &origin) {
+        if self.last_local_hash == Some(sha256) || !self.can_accept_offer(&origin, transfer_id, seq) {
             return false;
         }
-        if self.last_local_hash == Some(sha256) {
-            return false;
-        }
+        self.inbound_transfers.retain(|(peer, _), _| peer != &origin);
         self.inbound_transfers.insert(
-            transfer_id,
+            (origin, transfer_id),
             InboundTransfer {
                 seq,
-                origin,
-                expected_sha256: sha256,
-                received_bytes: 0,
-                max_bytes,
+                last_activity: Instant::now(),
                 kind: InboundKind::Image {
                     width,
                     height,
                     total_bytes,
+                    sha256,
                     buf: Vec::with_capacity((total_bytes as usize).min(4 * 1024 * 1024)),
                 },
             },
@@ -355,221 +362,136 @@ impl ClipboardSyncCoordinator {
         total_bytes: u64,
         entries: Vec<SharedFileEntry>,
         cfg: &ClipboardSettings,
-    ) -> Result<bool> {
-        if !cfg.enabled || !cfg.sync_files {
-            return Ok(false);
-        }
+    ) -> Result<FileOffer> {
         let max_bytes = (cfg.max_file_mb as u64) * 1024 * 1024;
-        if total_bytes > max_bytes || entries.is_empty() || entries.len() > MAX_FILES_PER_CLIPBOARD
+        if !cfg.enabled || !cfg.sync_files || total_bytes > max_bytes
+            || entries.is_empty() || entries.len() > MAX_FILES_PER_CLIPBOARD
+            || !self.can_accept_offer(&origin, transfer_id, seq)
         {
-            return Ok(false);
+            return Ok(FileOffer::Rejected);
         }
-        for e in &entries {
-            if let Err(reason) = validate_rel_path(&e.rel_path) {
-                bail!("rejected unsafe clipboard file path {:?}: {reason}", e.rel_path);
-            }
+        let mut declared_bytes = 0u64;
+        let mut paths = HashSet::new();
+        for entry in &entries {
+            validate_rel_path(&entry.rel_path).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(paths.insert(&entry.rel_path), "duplicate clipboard path");
+            anyhow::ensure!(!entry.is_dir || (entry.size == 0 && entry.sha256 == [0; 32]),
+                "invalid directory entry");
+            declared_bytes = declared_bytes.checked_add(entry.size).context("file size overflow")?;
         }
-        if !self.accept_version(seq, &origin) {
-            return Ok(false);
-        }
+        anyhow::ensure!(declared_bytes == total_bytes && bundle_hash(&entries) == sha256,
+            "clipboard file manifest verification failed");
 
-        // Remove older ephemeral staged clipboard files before creating a new batch.
-        self.clear_old_staging();
-        let staging_dir = self
-            .staging_root
-            .join(format!("clip-{}-{}", origin.short(), transfer_id));
-        create_private_dir(&staging_dir)?;
-
-        // Pre-create directory entries.
-        for e in &entries {
-            if e.is_dir {
-                let target = staging_dir.join(&e.rel_path);
-                fs::create_dir_all(&target)?;
-            }
+        let staging = StagingDirectory(self.staging_root.join(uuid::Uuid::new_v4().to_string()));
+        create_private_dir(&staging.0)?;
+        for entry in entries.iter().filter(|entry| entry.is_dir) {
+            fs::create_dir_all(staging.0.join(&entry.rel_path))?;
         }
-        self.active_staging_dirs.push(staging_dir.clone());
-
+        self.inbound_transfers.retain(|(peer, _), _| peer != &origin);
+        if entries.iter().all(|entry| entry.is_dir) {
+            return Ok(FileOffer::Complete(self.complete_files(seq, &origin, staging, &entries)));
+        }
         self.inbound_transfers.insert(
-            transfer_id,
+            (origin, transfer_id),
             InboundTransfer {
                 seq,
-                origin,
-                expected_sha256: sha256,
-                received_bytes: 0,
-                max_bytes,
-                kind: InboundKind::Files {
-                    staging_dir,
-                    entries,
-                    total_bytes,
-                    open_file: None,
-                    completed_hashes: HashMap::new(),
-                },
+                last_activity: Instant::now(),
+                kind: InboundKind::Files(FileBundle { staging, entries, current: None, next_index: 0 }),
             },
         );
-        Ok(true)
+        Ok(FileOffer::AwaitingChunks)
     }
 
-    /// Consume an inbound binary chunk. Returns `Ok(Some(payload))` once the entire
-    /// image or file bundle completes and passes SHA-256 verification.
-    pub fn on_data_chunk(&mut self, chunk: BinaryChunk) -> Result<Option<ClipboardPayload>> {
-        let Some(xfer) = self.inbound_transfers.get_mut(&chunk.transfer_id) else {
+    pub fn on_data_chunk(&mut self, from: DeviceId, chunk: BinaryChunk) -> Result<Option<ClipboardPayload>> {
+        let key = (from, chunk.transfer_id);
+        let Some(mut transfer) = self.inbound_transfers.remove(&key) else {
             return Ok(None);
         };
-        xfer.received_bytes = xfer.received_bytes.saturating_add(chunk.data.len() as u64);
-        if xfer.received_bytes > xfer.max_bytes {
-            self.inbound_transfers.remove(&chunk.transfer_id);
-            bail!("transfer {} exceeded configured size limit", chunk.transfer_id);
+        if (transfer.seq, &key.0) < (self.latest_version.0, &self.latest_version.1) {
+            bail!("clipboard transfer was superseded");
+        }
+        match &mut transfer.kind {
+            InboundKind::Image { total_bytes, buf, .. } => {
+                anyhow::ensure!(chunk.file_index == 0 && chunk.offset == buf.len() as u64,
+                    "invalid clipboard image offset");
+                let next_len = chunk.offset + chunk.data.len() as u64;
+                anyhow::ensure!(next_len <= *total_bytes && chunk.is_last == (next_len == *total_bytes),
+                    "invalid clipboard image size");
+                buf.extend_from_slice(&chunk.data);
+            }
+            InboundKind::Files(bundle) => bundle.write_chunk(&chunk)?,
+        }
+        if !chunk.is_last {
+            transfer.last_activity = Instant::now();
+            self.inbound_transfers.insert(key, transfer);
+            return Ok(None);
         }
 
-        match &mut xfer.kind {
-            InboundKind::Image {
-                width: _,
-                height: _,
-                total_bytes,
-                buf,
-            } => {
-                buf.extend_from_slice(&chunk.data);
-                if chunk.is_last || buf.len() as u64 >= *total_bytes {
-                    let xfer = self.inbound_transfers.remove(&chunk.transfer_id).unwrap();
-                    let InboundKind::Image {
-                        width, height, buf, ..
-                    } = xfer.kind
-                    else {
-                        unreachable!();
-                    };
-                    let payload = ClipboardPayload::Image {
-                        png_bytes: buf,
-                        width,
-                        height,
-                    };
-                    let actual = payload.content_hash();
-                    if actual != xfer.expected_sha256 {
-                        bail!("clipboard image SHA-256 verification failed");
-                    }
-                    self.last_injected_hash = Some(actual);
-                    self.last_local_hash = Some(actual);
-                    self.latest_version = (xfer.seq, xfer.origin);
-                    return Ok(Some(payload));
-                }
-                Ok(None)
+        let payload = match transfer.kind {
+            InboundKind::Image { width, height, buf, sha256, .. } => {
+                let payload = ClipboardPayload::Image { png_bytes: buf, width, height };
+                anyhow::ensure!(payload.content_hash() == sha256, "clipboard image SHA-256 verification failed");
+                self.record_injected(transfer.seq, &key.0, &payload);
+                payload
             }
-            InboundKind::Files {
-                staging_dir,
-                entries,
-                total_bytes: _,
-                open_file,
-                completed_hashes,
-            } => {
-                let entry = entries
-                    .get(chunk.file_index as usize)
-                    .ok_or_else(|| anyhow::anyhow!("invalid file_index {}", chunk.file_index))?
-                    .clone();
-                if entry.is_dir {
-                    return Ok(None);
-                }
-
-                let needs_open = match open_file {
-                    Some((idx, _, _)) => *idx != chunk.file_index,
-                    None => true,
-                };
-                if needs_open {
-                    if let Some((prev_idx, f, ctx)) = open_file.take() {
-                        drop(f);
-                        let d = ctx.finish();
-                        let mut h = [0u8; 32];
-                        h.copy_from_slice(d.as_ref());
-                        completed_hashes.insert(prev_idx, h);
-                    }
-                    let target = staging_dir.join(&entry.rel_path);
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let f = File::create(&target)?;
-                    *open_file = Some((chunk.file_index, f, DigestCtx::new(&SHA256)));
-                }
-
-                if let Some((_, f, ctx)) = open_file.as_mut() {
-                    if !chunk.data.is_empty() {
-                        f.write_all(&chunk.data)?;
-                        ctx.update(&chunk.data);
-                    }
-                }
-
-                if chunk.is_last {
-                    if let Some((prev_idx, mut f, ctx)) = open_file.take() {
-                        f.flush()?;
-                        drop(f);
-                        let d = ctx.finish();
-                        let mut h = [0u8; 32];
-                        h.copy_from_slice(d.as_ref());
-                        completed_hashes.insert(prev_idx, h);
-                    }
-                    // Verify every file entry hash!
-                    for (idx, e) in entries.iter().enumerate() {
-                        if e.is_dir {
-                            continue;
-                        }
-                        if e.size == 0 {
-                            let target = staging_dir.join(&e.rel_path);
-                            if !target.exists() {
-                                if let Some(p) = target.parent() {
-                                    fs::create_dir_all(p)?;
-                                }
-                                File::create(&target)?;
-                            }
-                            let empty_hash = sha256_bytes(&[]);
-                            if e.sha256 != empty_hash {
-                                bail!("empty file hash mismatch for {}", e.rel_path);
-                            }
-                            continue;
-                        }
-                        let Some(actual) = completed_hashes.get(&(idx as u32)) else {
-                            bail!("missing file data for {}", e.rel_path);
-                        };
-                        if actual != &e.sha256 {
-                            bail!("file SHA-256 verification failed for {}", e.rel_path);
-                        }
-                    }
-
-                    let xfer = self.inbound_transfers.remove(&chunk.transfer_id).unwrap();
-                    let InboundKind::Files {
-                        staging_dir,
-                        entries,
-                        ..
-                    } = xfer.kind
-                    else {
-                        unreachable!();
-                    };
-
-                    // Collect top-level staged paths for OS clipboard (`CF_HDROP` / `NSURL` / `uri-list`).
-                    let mut top_names: Vec<PathBuf> = Vec::new();
-                    for e in &entries {
-                        let top = e.rel_path.split('/').next().unwrap_or(&e.rel_path);
-                        let p = staging_dir.join(top);
-                        if !top_names.contains(&p) {
-                            top_names.push(p);
-                        }
-                    }
-                    let payload = ClipboardPayload::Files { paths: top_names };
-                    let h = payload.content_hash();
-                    self.last_injected_hash = Some(h);
-                    self.last_local_hash = Some(h);
-                    self.latest_version = (xfer.seq, xfer.origin);
-                    return Ok(Some(payload));
-                }
-                Ok(None)
+            InboundKind::Files(bundle) => {
+                self.complete_files(transfer.seq, &key.0, bundle.staging, &bundle.entries)
             }
+        };
+        Ok(Some(payload))
+    }
+
+    fn can_accept_offer(&self, origin: &DeviceId, transfer_id: u64, seq: u64) -> bool {
+        (seq, origin) >= (self.latest_version.0, &self.latest_version.1)
+            && !self.inbound_transfers.iter().any(|((peer, id), transfer)| {
+                peer == origin && (*id == transfer_id || transfer.seq >= seq)
+            })
+    }
+
+    fn complete_files(&mut self, seq: u64, origin: &DeviceId, staging: StagingDirectory,
+        entries: &[SharedFileEntry]) -> ClipboardPayload {
+        let mut seen = HashSet::new();
+        let paths = entries.iter()
+            .filter_map(|entry| entry.rel_path.split('/').next())
+            .filter(|top| seen.insert(*top))
+            .map(|top| staging.0.join(top))
+            .collect();
+        let payload = ClipboardPayload::Files { paths };
+        self.record_injected(seq, origin, &payload);
+        self.active_staging_dirs.push(staging);
+        payload
+    }
+
+    fn record_injected(&mut self, seq: u64, origin: &DeviceId, payload: &ClipboardPayload) {
+        self.accept_version(seq, origin);
+        let hash = payload.content_hash();
+        self.last_injected_hash = Some(hash);
+        self.last_local_hash = Some(hash);
+    }
+
+    pub(crate) fn finish_staged_files(&mut self, installed: bool) {
+        let newest = self.active_staging_dirs.pop();
+        if installed {
+            self.active_staging_dirs.clear();
+            self.active_staging_dirs.extend(newest);
         }
     }
 
-    pub fn clear_old_staging(&mut self) {
-        for dir in self.active_staging_dirs.drain(..) {
-            let _ = fs::remove_dir_all(dir);
-        }
+    pub(crate) fn remove_peer_transfers(&mut self, peer: &DeviceId) {
+        self.inbound_transfers.retain(|(origin, _), _| origin != peer);
+    }
+
+    pub(crate) fn expire_transfers(&mut self) {
+        self.inbound_transfers.retain(|_, transfer| transfer.last_activity.elapsed() < Duration::from_secs(60));
+    }
+
+    pub(crate) fn cancel_transfers(&mut self) {
+        self.inbound_transfers.clear();
     }
 
     pub fn clear_all_cache(&mut self) {
-        self.clear_old_staging();
+        self.cancel_transfers();
+        self.active_staging_dirs.clear();
         let _ = fs::remove_dir_all(&self.staging_root);
         let _ = create_private_dir(&self.staging_root);
     }
@@ -585,10 +507,74 @@ impl ClipboardSyncCoordinator {
     }
 }
 
-impl Drop for ClipboardSyncCoordinator {
-    fn drop(&mut self) {
-        self.clear_old_staging();
+impl FileBundle {
+    fn write_chunk(&mut self, chunk: &BinaryChunk) -> Result<()> {
+        let index = chunk.file_index as usize;
+        let entry = self.entries.get(index).context("invalid clipboard file index")?;
+        anyhow::ensure!(!entry.is_dir && index >= self.next_index, "unexpected clipboard file index");
+        if self.current.as_ref().is_some_and(|file| file.index != index) {
+            bail!("previous clipboard file is incomplete");
+        }
+        if self.current.is_none() {
+            self.finish_missing_empty_files(index)?;
+            let entry = &self.entries[index];
+            let target = self.staging.0.join(&entry.rel_path);
+            fs::create_dir_all(target.parent().context("missing clipboard parent directory")?)?;
+            self.current = Some(IncomingFile {
+                index,
+                file: File::create_new(target)?,
+                digest: DigestCtx::new(&SHA256),
+                received: 0,
+            });
+        }
+
+        let entry = &self.entries[index];
+        let file = self.current.as_mut().context("clipboard file unavailable")?;
+        anyhow::ensure!(chunk.offset == file.received
+            && chunk.data.len() as u64 <= entry.size - file.received,
+            "invalid clipboard file size or offset");
+        file.file.write_all(&chunk.data)?;
+        file.digest.update(&chunk.data);
+        file.received += chunk.data.len() as u64;
+        if file.received == entry.size {
+            let mut file = self.current.take().unwrap();
+            file.file.flush()?;
+            anyhow::ensure!(file.digest.finish().as_ref() == entry.sha256,
+                "clipboard file SHA-256 verification failed");
+            self.next_index = index + 1;
+        }
+        if chunk.is_last {
+            anyhow::ensure!(self.current.is_none(), "clipboard file data is incomplete");
+            self.finish_missing_empty_files(self.entries.len())?;
+        }
+        Ok(())
     }
+
+    fn finish_missing_empty_files(&mut self, end: usize) -> Result<()> {
+        for entry in &self.entries[self.next_index..end] {
+            if entry.is_dir {
+                continue;
+            }
+            anyhow::ensure!(entry.size == 0 && entry.sha256 == sha256_bytes(&[]),
+                "missing or invalid clipboard file data");
+            let target = self.staging.0.join(&entry.rel_path);
+            fs::create_dir_all(target.parent().context("missing clipboard parent directory")?)?;
+            File::create_new(target)?;
+        }
+        self.next_index = end;
+        Ok(())
+    }
+}
+
+fn bundle_hash(entries: &[SharedFileEntry]) -> [u8; 32] {
+    let mut digest = DigestCtx::new(&SHA256);
+    for entry in entries {
+        digest.update(entry.rel_path.as_bytes());
+        digest.update(&entry.size.to_be_bytes());
+        digest.update(&[u8::from(entry.is_dir)]);
+        digest.update(&entry.sha256);
+    }
+    digest.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
 }
 
 fn collect_entries(
@@ -794,14 +780,14 @@ mod tests {
             panic!()
         };
 
-        assert!(b
+        assert!(matches!(b
             .on_remote_files_offer(transfer_id, seq, origin, sha256, total_bytes, entries, &cfg)
-            .unwrap());
+            .unwrap(), FileOffer::AwaitingChunks));
 
         for (i, (file_idx, src)) in sources.iter().enumerate() {
             let bytes = fs::read(src).unwrap();
             let res = b
-                .on_data_chunk(BinaryChunk {
+                .on_data_chunk(dev_a.clone(), BinaryChunk {
                     transfer_id,
                     file_index: *file_idx,
                     offset: 0,

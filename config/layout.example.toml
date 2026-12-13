@@ -2,9 +2,8 @@
 # Copy to config/layout.toml and edit for your machines.
 
 [server]
-# Address the server listens on. 0.0.0.0 accepts LAN clients; use 127.0.0.1
-# to restrict to this machine (handy for the localhost demo below).
-bind = "0.0.0.0:24800"
+# The unencrypted development server accepts loopback connections only.
+bind = "127.0.0.1:24800"
 # Shared secret. Clients must pass the same value via `--token`. Change this.
 token = "change-me"
 

@@ -16,7 +16,7 @@ pub use frame::{
 pub use layout::{
     BoundaryMode, ClusterTopology, DevicePlacement, DeviceTopology, Edge, EdgeMask,
     EdgeResistanceTracker, EdgeSensitivity, Layout, Monitor, PointerRoutingState, Position, Rect,
-    Screen, StepOutcome,
+    RoutingTopology, Screen, StepOutcome,
 };
 pub use message::{
     validate_rel_path, ArchKind, Button, ChannelRole, DeviceId, KeyCode, Message, ModifierFlags,

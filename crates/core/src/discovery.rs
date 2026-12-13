@@ -86,9 +86,14 @@ impl DiscoveryService {
         let ver = PROTOCOL_VERSION.to_string();
         let pairing = if pairing_open { "1" } else { "0" };
 
+        // A DNS-SD TXT string is at most 255 bytes, including "name=".
+        let mut name_end = device_name.len().min(250);
+        while !device_name.is_char_boundary(name_end) {
+            name_end -= 1;
+        }
         let props = [
             ("id", self.local_id.as_str()),
-            ("name", device_name),
+            ("name", &device_name[..name_end]),
             ("os", os.as_str()),
             ("arch", arch.as_str()),
             ("ver", ver.as_str()),

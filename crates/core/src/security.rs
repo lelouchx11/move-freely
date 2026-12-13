@@ -318,11 +318,11 @@ pub fn verify_pair_proof(expected: &[u8; 32], candidate: &[u8; 32]) -> bool {
 // Pairing PIN State & Rate Limiter
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct ActivePairingWindow {
-    pub pin: String,
-    pub expires_at: Instant,
-    pub failed_attempts: u32,
+#[derive(Clone)]
+pub(crate) struct PairingCode {
+    pub(crate) pin: String,
+    expires_at: Instant,
+    window_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,103 +332,131 @@ pub struct PairingStatus {
     pub expires_in_secs: u64,
 }
 
-pub struct PairingManager {
-    state: Mutex<Option<ActivePairingWindow>>,
-    locked_until: Mutex<Option<Instant>>,
+#[derive(Default)]
+struct PairingState {
+    window: Option<PairingCode>,
+    window_id: u64,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
 }
 
-impl Default for PairingManager {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Default)]
+pub struct PairingManager {
+    state: Mutex<PairingState>,
+}
+
+pub fn validate_pairing_pin(pin: &str) -> Result<()> {
+    anyhow::ensure!(pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit()),
+        "pairing PIN must contain exactly six ASCII digits");
+    Ok(())
 }
 
 impl PairingManager {
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-            locked_until: Mutex::new(None),
-        }
+        Self::default()
     }
 
-    /// Open a fresh 6-digit pairing PIN valid for `ttl` (default 120s).
     pub fn open_window(&self, custom_pin: Option<String>, ttl: Duration) -> Result<String> {
         let pin = match custom_pin {
-            Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-            _ => {
-                let raw = random_u64()? % 1_000_000;
-                format!("{raw:06}")
+            Some(pin) => {
+                validate_pairing_pin(&pin)?;
+                pin
             }
+            None => format!("{:06}", random_u64()? % 1_000_000),
         };
-        let mut guard = self.state.lock().unwrap();
-        *guard = Some(ActivePairingWindow {
+        let mut state = self.state.lock().unwrap();
+        state.check_rate_limit(Instant::now())?;
+        state.window_id += 1;
+        state.window = Some(PairingCode {
             pin: pin.clone(),
             expires_at: Instant::now() + ttl,
-            failed_attempts: 0,
+            window_id: Some(state.window_id),
         });
         Ok(pin)
     }
 
     pub fn close_window(&self) {
-        *self.state.lock().unwrap() = None;
+        self.state.lock().unwrap().window = None;
     }
 
     pub fn status(&self) -> PairingStatus {
-        let mut guard = self.state.lock().unwrap();
-        if let Some(win) = guard.as_ref() {
-            if let Some(rem) = win.expires_at.checked_duration_since(Instant::now()) {
-                return PairingStatus {
-                    active: true,
-                    pin: Some(win.pin.clone()),
-                    expires_in_secs: rem.as_secs(),
-                };
-            }
-            *guard = None;
-        }
+        let state = self.state.lock().unwrap();
+        let active = state.window.as_ref().and_then(|code| {
+            let remaining = code.expires_at.checked_duration_since(Instant::now())?;
+            Some((code, remaining))
+        });
         PairingStatus {
-            active: false,
-            pin: None,
-            expires_in_secs: 0,
+            active: active.is_some(),
+            pin: active.map(|(code, _)| code.pin.clone()),
+            expires_in_secs: active.map_or(0, |(_, remaining)| remaining.as_secs()),
         }
-    }
-
-    /// Return active PIN if open and not rate-limited.
-    pub fn check_rate_limit(&self) -> Result<()> {
-        let mut lock = self.locked_until.lock().unwrap();
-        if let Some(until) = *lock {
-            if Instant::now() < until {
-                anyhow::bail!("too many failed pairing attempts; try again shortly");
-            }
-            *lock = None;
-        }
-        Ok(())
     }
 
     pub fn current_pin(&self) -> Option<String> {
-        let mut guard = self.state.lock().unwrap();
-        if let Some(win) = guard.as_ref() {
-            if Instant::now() < win.expires_at {
-                return Some(win.pin.clone());
-            }
-            *guard = None;
-        }
-        None
+        self.status().pin
     }
 
-    pub fn record_failure(&self) {
-        let mut guard = self.state.lock().unwrap();
-        if let Some(win) = guard.as_mut() {
-            win.failed_attempts += 1;
-            if win.failed_attempts >= 5 {
-                *guard = None;
-                *self.locked_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(30));
+    pub(crate) fn code_for_attempt(&self) -> Result<PairingCode> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.check_rate_limit(now)?;
+        if let Some(code) = &state.window {
+            if code.expires_at > now {
+                return Ok(code.clone());
             }
         }
+        // An unsolicited code exists only inside this connection and its
+        // consent prompt. It never becomes an advertised pairing window.
+        Ok(PairingCode {
+            pin: format!("{:06}", random_u64()? % 1_000_000),
+            expires_at: now + Duration::from_secs(120),
+            window_id: None,
+        })
     }
 
-    pub fn record_success(&self) {
-        *self.state.lock().unwrap() = None;
-        *self.locked_until.lock().unwrap() = None;
+    pub(crate) fn verify_attempt(
+        &self,
+        code: &PairingCode,
+        verify: impl FnOnce(&str) -> bool,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.check_rate_limit(now)?;
+        anyhow::ensure!(code.expires_at > now, "pairing PIN expired");
+        if code.window_id.is_some() {
+            anyhow::ensure!(state.window.as_ref().and_then(|w| w.window_id) == code.window_id,
+                "pairing window closed or changed");
+        }
+        if verify(&code.pin) {
+            if code.window_id.is_some() {
+                state.window = None;
+            }
+            state.failed_attempts = 0;
+            return Ok(());
+        }
+        state.failed_attempts += 1;
+        if state.failed_attempts >= 5 {
+            state.window = None;
+            state.locked_until = Some(now + Duration::from_secs(30));
+        }
+        anyhow::bail!("invalid pairing PIN");
+    }
+}
+
+impl PairingCode {
+    pub(crate) fn requires_consent(&self) -> bool {
+        self.window_id.is_none()
+    }
+}
+
+impl PairingState {
+    fn check_rate_limit(&mut self, now: Instant) -> Result<()> {
+        if let Some(until) = self.locked_until {
+            anyhow::ensure!(now >= until, "too many failed pairing attempts; try again shortly");
+            self.locked_until = None;
+            self.failed_attempts = 0;
+        }
+        Ok(())
     }
 }
 
@@ -663,10 +691,40 @@ mod tests {
             assert!(!verify_pair_proof(&p1, &wrong));
         }
 
-        for _ in 0..5 {
-            mgr.record_failure();
+        let code = mgr.code_for_attempt().unwrap();
+        let evaluations = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    assert!(mgr.verify_attempt(&code, |_| {
+                        evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }).is_err());
+                });
+            }
+        });
+        assert_eq!(evaluations.into_inner(), 5);
+        assert!(mgr.code_for_attempt().is_err());
+    }
+
+    #[test]
+    fn pairing_codes_keep_manual_windows_and_consent_separate() {
+        let pairing = PairingManager::new();
+        for invalid in ["", " ", "1", "1234567", "１２３４５６", " 012345"] {
+            assert!(pairing.open_window(Some(invalid.into()), Duration::from_secs(60)).is_err());
         }
-        assert!(mgr.check_rate_limit().is_err());
+        let first = pairing.code_for_attempt().unwrap();
+        let second = pairing.code_for_attempt().unwrap();
+        assert!(first.requires_consent());
+        assert!(second.requires_consent());
+        assert!(!pairing.status().active);
+
+        let ttl = Duration::from_secs(60);
+        assert_eq!(pairing.open_window(Some("012345".into()), ttl).unwrap(), "012345");
+        let old = pairing.code_for_attempt().unwrap();
+        assert!(!old.requires_consent());
+        pairing.open_window(Some("012345".into()), ttl).unwrap();
+        assert!(pairing.verify_attempt(&old, |_| panic!("superseded code was checked")).is_err());
     }
 
     #[test]

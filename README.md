@@ -47,6 +47,9 @@ cargo run -p mf -- selftest
 
 ### Legacy Demo / Echo Pipe Verification
 
+The unencrypted `mf serve` and `mf connect` commands are for loopback testing.
+Use the desktop app or `mf daemon` for encrypted connections between computers.
+
 ```sh
 # Terminal A
 cargo run -p mf -- serve --config config/layout.example.toml --demo

@@ -1,9 +1,10 @@
 //! Legacy v1-compatible client command (`mf connect ... [--echo]`),
 //! backed by `mf-core` native input injection.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use mf_core::input::headless::HeadlessInjector;
 use mf_core::input::{new_native_injector, PlatformInjector};
 use mf_protocol::{
@@ -13,7 +14,7 @@ use mf_protocol::{
 use tokio::net::TcpStream;
 
 pub struct ConnectOptions {
-    pub addr: String,
+    pub addr: SocketAddr,
     pub name: String,
     pub token: String,
     pub width: u32,
@@ -22,11 +23,14 @@ pub struct ConnectOptions {
 }
 
 pub async fn run(opts: ConnectOptions) -> Result<()> {
-    let mut stream = TcpStream::connect(&opts.addr).await?;
+    anyhow::ensure!(opts.addr.ip().is_loopback(), "the unencrypted legacy client requires a loopback address");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(opts.addr))
+        .await.context("legacy client connection timed out")??;
     stream.set_nodelay(true).ok();
     tracing::info!(addr = %opts.addr, name = %opts.name, "connected, sending hello");
 
-    write_frame(
+    tokio::time::timeout_at(deadline, write_frame(
         &mut stream,
         &Message::Hello {
             device_id: DeviceId::from(opts.token.clone()),
@@ -50,10 +54,12 @@ pub async fn run(opts: ConnectOptions) -> Result<()> {
             }],
             capabilities: PeerCapabilities::default(),
         },
-    )
-    .await?;
+    ))
+    .await.context("legacy client hello timed out")??;
 
-    match read_frame(&mut stream).await? {
+    match tokio::time::timeout_at(deadline, read_frame(&mut stream))
+        .await.context("legacy client handshake timed out")??
+    {
         Some(Message::Welcome { name, .. }) => {
             tracing::info!(server = %name, "accepted by server");
         }

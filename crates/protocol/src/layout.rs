@@ -566,8 +566,24 @@ impl ClusterTopology {
         (best_x, best_y)
     }
 
-    /// Advance the pointer when the controller is driving a **remote** device
-    /// via relative hardware deltas `(dx, dy)`.
+    /// Prepare monitor geometry once for repeated pointer routing.
+    pub fn prepare_pointer_routing(&self) -> RoutingTopology {
+        RoutingTopology {
+            devices: self
+                .devices
+                .iter()
+                .map(|dev| RoutingDevice {
+                    id: dev.device_id.clone(),
+                    enabled: dev.enabled,
+                    enabled_edges: dev.placement.enabled_edges,
+                    monitors: self.global_monitors_for(&dev.device_id),
+                })
+                .collect(),
+            boundary_mode: self.boundary_mode,
+        }
+    }
+
+    /// Advance the pointer when the controller is driving a remote device.
     pub fn step_remote(
         &self,
         state: &mut PointerRoutingState,
@@ -576,11 +592,63 @@ impl ClusterTopology {
         now_ms: u64,
         sens: &EdgeSensitivity,
     ) -> Option<StepOutcome> {
-        let mons = self.global_monitors_for(&state.focused_device);
+        self.prepare_pointer_routing()
+            .step_remote(state, dx, dy, now_ms, sens)
+    }
+
+    /// Check whether a local pointer should transition to a neighbouring device.
+    pub fn check_local_edge_crossing(
+        &self,
+        local_id: &DeviceId,
+        os_x: i32,
+        os_y: i32,
+        dx: i32,
+        dy: i32,
+        now_ms: u64,
+        tracker: &mut EdgeResistanceTracker,
+        sens: &EdgeSensitivity,
+    ) -> Option<StepOutcome> {
+        self.prepare_pointer_routing()
+            .check_local_edge_crossing(local_id, os_x, os_y, dx, dy, now_ms, tracker, sens)
+    }
+}
+
+struct RoutingDevice {
+    id: DeviceId,
+    enabled: bool,
+    enabled_edges: EdgeMask,
+    monitors: Vec<GlobalMonitor>,
+}
+
+/// Normalized monitor geometry for routing pointer events without reallocating.
+pub struct RoutingTopology {
+    devices: Vec<RoutingDevice>,
+    boundary_mode: BoundaryMode,
+}
+
+impl RoutingTopology {
+    fn device(&self, id: &DeviceId) -> Option<&RoutingDevice> {
+        self.devices.iter().find(|dev| &dev.id == id)
+    }
+
+    /// Advance the remote pointer using hardware deltas.
+    pub fn step_remote(
+        &self,
+        state: &mut PointerRoutingState,
+        dx: i32,
+        dy: i32,
+        now_ms: u64,
+        sens: &EdgeSensitivity,
+    ) -> Option<StepOutcome> {
+        let mons = &self.device(&state.focused_device)?.monitors;
         if mons.is_empty() {
             return None;
         }
-        let scale = sens.pointer_sensitivity.clamp(0.1, 5.0);
+        let scale = if sens.pointer_sensitivity.is_finite() {
+            sens.pointer_sensitivity.clamp(0.1, 5.0)
+        } else {
+            1.0
+        };
         let total_dx = state.rem_x + (dx as f64) * scale;
         let total_dy = state.rem_y + (dy as f64) * scale;
         let step_x = total_dx.trunc();
@@ -591,7 +659,7 @@ impl ClusterTopology {
         let cur_mon = mons
             .iter()
             .find(|m| m.canvas_rect.contains_f64(state.canvas_x, state.canvas_y))
-            .or_else(|| nearest_monitor_canvas(&mons, state.canvas_x, state.canvas_y))?;
+            .or_else(|| nearest_monitor_canvas(mons, state.canvas_x, state.canvas_y))?;
 
         let next_x = state.canvas_x + step_x;
         let next_y = state.canvas_y + step_y;
@@ -648,7 +716,7 @@ impl ClusterTopology {
                 state.rem_x = 0.0;
                 state.rem_y = 0.0;
                 return Some(StepOutcome::Crossed {
-                    target_device: target_dev,
+                    target_device: target_dev.clone(),
                     os_x,
                     os_y,
                     canvas_x: entry_cx,
@@ -679,11 +747,11 @@ impl ClusterTopology {
         tracker: &mut EdgeResistanceTracker,
         sens: &EdgeSensitivity,
     ) -> Option<StepOutcome> {
-        let mons = self.global_monitors_for(local_id);
+        let mons = &self.device(local_id)?.monitors;
         let cur_mon = mons
             .iter()
             .find(|m| m.os_rect.contains_point(os_x, os_y))
-            .or_else(|| nearest_monitor_os(&mons, os_x, os_y))?;
+            .or_else(|| nearest_monitor_os(mons, os_x, os_y))?;
 
         let (cx, cy) = cur_mon.os_to_canvas(os_x, os_y);
 
@@ -732,7 +800,7 @@ impl ClusterTopology {
         if tracker.push(local_id, edge, push_px, now_ms, sens) {
             let (target_os_x, target_os_y) = target_mon.canvas_to_os(entry_cx, entry_cy);
             Some(StepOutcome::Crossed {
-                target_device: target_dev,
+                target_device: target_dev.clone(),
                 os_x: target_os_x,
                 os_y: target_os_y,
                 canvas_x: entry_cx,
@@ -751,9 +819,9 @@ impl ClusterTopology {
         cx: f64,
         cy: f64,
         sens: &EdgeSensitivity,
-    ) -> Option<(DeviceId, GlobalMonitor, f64, f64)> {
+    ) -> Option<(&DeviceId, &GlobalMonitor, f64, f64)> {
         let from_dev = self.device(from_id)?;
-        if !from_dev.placement.enabled_edges.allows(edge) {
+        if !from_dev.enabled_edges.allows(edge) {
             return None;
         }
         if is_in_corner_deadzone(from_rect, edge, cx, cy, sens.corner_deadzone_px) {
@@ -761,16 +829,16 @@ impl ClusterTopology {
         }
 
         let tol = sens.adjacency_tolerance_px.max(1);
-        let mut best: Option<(i32, DeviceId, GlobalMonitor, f64, f64)> = None;
+        let mut best: Option<(i32, &DeviceId, &GlobalMonitor, f64, f64)> = None;
 
         for dev in &self.devices {
-            if !dev.enabled || &dev.device_id == from_id {
+            if !dev.enabled || &dev.id == from_id {
                 continue;
             }
-            if !dev.placement.enabled_edges.allows(edge.opposite()) {
+            if !dev.enabled_edges.allows(edge.opposite()) {
                 continue;
             }
-            for mon in self.global_monitors_for(&dev.device_id) {
+            for mon in &dev.monitors {
                 let mr = mon.canvas_rect;
                 let gap = match edge {
                     Edge::Right => (mr.x - from_rect.right()).abs(),
@@ -833,11 +901,11 @@ impl ClusterTopology {
                 let replace = match &best {
                     None => true,
                     Some((best_gap, best_id, _, _, _)) => {
-                        gap < *best_gap || (gap == *best_gap && dev.device_id < *best_id)
+                        gap < *best_gap || (gap == *best_gap && &dev.id < *best_id)
                     }
                 };
                 if replace {
-                    best = Some((gap, dev.device_id.clone(), mon, entry_x, entry_y));
+                    best = Some((gap, &dev.id, mon, entry_x, entry_y));
                 }
             }
         }

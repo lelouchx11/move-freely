@@ -166,16 +166,18 @@ pub fn validate_rel_path(rel_path: &str) -> Result<(), &'static str> {
     if rel_path.starts_with('/') {
         return Err("absolute path is not allowed");
     }
-    // Reject Windows drive prefixes like `C:`
-    if rel_path.as_bytes().get(1) == Some(&b':') {
-        return Err("drive-qualified path is not allowed");
-    }
     for segment in rel_path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty() || segment == "." || segment == ".."
+            || segment.contains(':') || segment.ends_with(['.', ' '])
+        {
             return Err("invalid path segment");
         }
     }
     Ok(())
+}
+
+fn serialize_finite_scroll<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(if value.is_finite() { *value } else { 0.0 })
 }
 
 /// A single protocol message. Serialized as tagged JSON inside a Control frame.
@@ -279,7 +281,13 @@ pub enum Message {
     /// Mouse button transition.
     MouseButton { button: Button, pressed: bool },
     /// Scroll wheel delta (positive dy = scroll up, positive dx = scroll right).
-    Scroll { dx: f64, dy: f64, continuous: bool },
+    Scroll {
+        #[serde(serialize_with = "serialize_finite_scroll")]
+        dx: f64,
+        #[serde(serialize_with = "serialize_finite_scroll")]
+        dy: f64,
+        continuous: bool,
+    },
     /// Keyboard key transition using a normalized physical key code plus optional
     /// Unicode text resolved by the source layout.
     KeyEvent {
@@ -590,6 +598,16 @@ impl KeyCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_serialization_keeps_the_wire_values_finite() {
+        let scroll = Message::Scroll { dx: f64::NAN, dy: 1.25, continuous: true };
+        let json = serde_json::to_string(&scroll).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Message>(&json).unwrap(),
+            Message::Scroll { dx: 0.0, dy: 1.25, continuous: true },
+        );
+    }
 
     #[test]
     fn message_json_round_trips() {
