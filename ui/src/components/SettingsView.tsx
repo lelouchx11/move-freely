@@ -78,6 +78,49 @@ function LimitSetting({ title, value, max, onCommit }: {
   );
 }
 
+function BindIpSetting({ value, onCommit }: {
+  value: string;
+  onCommit: (value: string) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <Setting title="Bind IP address" description="Network interface to listen on (0.0.0.0 for all IPv4, :: for all IPv6).">
+      <input className="input mono" type="text" aria-label="Bind IP address" style={{ width: 150 }}
+        value={draft ?? value} onChange={(event) => setDraft(event.target.value)}
+        placeholder="0.0.0.0" spellCheck={false} autoComplete="off"
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+        onBlur={(event) => {
+          const next = event.target.value.trim();
+          if (next && next !== value) void onCommit(next);
+          setDraft(null);
+        }} />
+    </Setting>
+  );
+}
+
+function PortSetting({ value, activePort, onCommit }: {
+  value: number;
+  activePort: number;
+  onCommit: (value: number) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <Setting title="Listen port" description={value === 0 ? `Automatic (currently ${activePort}).` : "TCP port used for encrypted peer connections."}>
+      <input className="input mono" type="number" aria-label="Listen port" min={0} max={65535} step={1}
+        style={{ width: 96 }} value={draft ?? value} onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+        onBlur={(event) => {
+          const next = event.target.valueAsNumber;
+          if (Number.isFinite(next)) {
+            const clamped = Math.min(65535, Math.max(0, Math.round(next)));
+            if (clamped !== value) void onCommit(clamped);
+          }
+          setDraft(null);
+        }} />
+    </Setting>
+  );
+}
+
 export function SettingsView({ snapshot }: { snapshot: ClusterSnapshot }) {
   const { config, local, peers } = snapshot;
   const { run } = useActions();
@@ -188,6 +231,9 @@ export function SettingsView({ snapshot }: { snapshot: ClusterSnapshot }) {
               <ToggleSetting title="Automatic reconnection" description="Reconnect after a network drop or when this computer wakes." checked={config.auto_reconnect} onChange={(checked) => save({ auto_reconnect: checked })} />
               <ToggleSetting title="Launch on startup" description="Start Move Freely automatically when you sign in." checked={config.launch_on_startup} onChange={(checked) => save({ launch_on_startup: checked })} />
               <ToggleSetting title="Local network only" description="Block connections to public IP addresses." checked={config.lan_only_ips} onChange={(checked) => save({ lan_only_ips: checked })} />
+              <ToggleSetting title="Allow routable IPs" description="Permit peers outside private LAN ranges (for VPN or routed subnets)." checked={config.allow_routable_ips} onChange={(checked) => save({ allow_routable_ips: checked })} />
+              <BindIpSetting value={config.bind_ip} onCommit={(bind_ip) => save({ bind_ip })} />
+              <PortSetting value={config.listen_port} activePort={local.listen_port} onCommit={(listen_port) => save({ listen_port })} />
               <Setting title={`OS permissions · ${local.permissions.session_type}`} description={local.permissions.summary}>
                 {local.os === "macos" && (
                   <div className="row permission-actions">

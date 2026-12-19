@@ -48,7 +48,7 @@
     },
     "linux": {
       "deb": {
-        "depends": ["libx11-6", "libxkbcommon0", "libxclip"]
+        "depends": ["libx11-6", "libxkbcommon0", "xclip"]
       }
     }
   }

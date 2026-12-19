@@ -637,3 +637,51 @@ async fn directory_only_clipboard_offer_is_delivered_without_chunks() {
     let _ = fs::remove_dir_all(sender_dir);
     let _ = fs::remove_dir_all(receiver_dir);
 }
+
+#[tokio::test]
+async fn live_listener_rebind_updates_port_and_rejects_invalid_ip() {
+    let (node, _io, dir, initial_addr) = start_node("rebind-node", vec![]).await;
+
+    // 1. Invalid bind IP should be rejected while keeping the existing listener alive.
+    let mut bad_cfg = node.snapshot().await.unwrap().config;
+    bad_cfg.bind_ip = "not-an-ip".into();
+    node.update_config(bad_cfg);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = node.snapshot().await.unwrap();
+            if snap.config.bind_ip == "127.0.0.1" && snap.local.listen_port == initial_addr.port() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("invalid bind_ip should be reverted");
+    assert!(tokio::net::TcpStream::connect(initial_addr).await.is_ok());
+
+    // 2. Picking a new ephemeral port rebinds live and accepts connections there.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let new_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut rebind_cfg = node.snapshot().await.unwrap().config;
+    rebind_cfg.listen_port = new_port;
+    node.update_config(rebind_cfg);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if node.snapshot().await.unwrap().local.listen_port == new_port {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener did not rebind to the new port");
+    let new_addr = std::net::SocketAddr::from(([127, 0, 0, 1], new_port));
+    assert!(tokio::net::TcpStream::connect(new_addr).await.is_ok());
+
+    node.shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = fs::remove_dir_all(dir);
+}

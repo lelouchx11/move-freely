@@ -68,17 +68,30 @@ pub fn check_permissions() -> PermissionStatus {
                 },
             }
         }
-        LinuxSessionKind::Wayland => PermissionStatus {
-            accessibility_granted: true,
-            input_monitoring_granted: false,
-            can_capture: false,
-            can_inject: true,
-            session_type: "wayland".into(),
-            summary: "Wayland session detected: remote control injection uses XDG RemoteDesktop/libei portal; global pointer capture on Wayland requires an X11 session or compositor InputCapture portal support".into(),
-            action_hint: Some(
-                "This Wayland device can receive control cleanly via XDG RemoteDesktop portal. To act as controller, switch to an X11 session or use a compositor supporting InputCapture portal.".into(),
-            ),
-        },
+        LinuxSessionKind::Wayland => {
+            let has_ei_socket = std::env::var_os("LIBEI_SOCKET").is_some();
+            let has_xwayland = std::env::var_os("DISPLAY").is_some();
+            let detail = if has_ei_socket {
+                "LIBEI_SOCKET detected for direct libei injection"
+            } else if has_xwayland {
+                "uses XDG RemoteDesktop/libei portal with XWayland XTest fallback"
+            } else {
+                "uses XDG RemoteDesktop/libei portal (no XWayland DISPLAY fallback detected)"
+            };
+            PermissionStatus {
+                accessibility_granted: true,
+                input_monitoring_granted: false,
+                can_capture: false,
+                can_inject: true,
+                session_type: "wayland".into(),
+                summary: format!(
+                    "Wayland session detected: remote control injection {detail}; global pointer capture on Wayland requires an X11 session or compositor InputCapture portal support"
+                ),
+                action_hint: Some(
+                    "This Wayland device can receive control via XDG RemoteDesktop portal. To act as controller, switch to an X11 session or use a compositor supporting InputCapture portal.".into(),
+                ),
+            }
+        }
         LinuxSessionKind::Headless => PermissionStatus {
             accessibility_granted: false,
             input_monitoring_granted: false,
@@ -686,8 +699,8 @@ impl PlatformInjector for X11Injector {
         &mut self,
         key: KeyCode,
         pressed: bool,
-        _text: Option<&str>,
-        _modifiers: ModifierFlags,
+        text: Option<&str>,
+        modifiers: ModifierFlags,
     ) -> Result<()> {
         self.held.record_key(key, pressed);
         let ev_type = if pressed {
@@ -695,7 +708,28 @@ impl PlatformInjector for X11Injector {
         } else {
             xproto::KEY_RELEASE_EVENT
         };
-        if let Some(evdev_code) = protocol_to_evdev_keycode(key) {
+        let resolved = protocol_to_evdev_keycode(key)
+            .map(|c| (c, false))
+            .or_else(|| match key {
+                KeyCode::Unicode(ch) => unicode_char_to_evdev(ch),
+                _ => text
+                    .filter(|s| s.chars().count() == 1)
+                    .and_then(|s| s.chars().next())
+                    .and_then(unicode_char_to_evdev),
+            });
+        if let Some((evdev_code, needs_shift)) = resolved {
+            let synth_shift = needs_shift && !modifiers.shift;
+            if synth_shift && pressed {
+                self.conn.xtest_fake_input(
+                    xproto::KEY_PRESS_EVENT,
+                    (42 + 8) as u8,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    self.keyboard_id,
+                )?;
+            }
             let x11_code = (evdev_code + 8) as u8;
             self.conn.xtest_fake_input(
                 ev_type,
@@ -706,6 +740,17 @@ impl PlatformInjector for X11Injector {
                 0,
                 self.keyboard_id,
             )?;
+            if synth_shift && !pressed {
+                self.conn.xtest_fake_input(
+                    xproto::KEY_RELEASE_EVENT,
+                    (42 + 8) as u8,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    self.keyboard_id,
+                )?;
+            }
             self.conn.flush()?;
         }
         Ok(())
@@ -932,18 +977,34 @@ impl PlatformInjector for WaylandEiInjector {
         &mut self,
         key: KeyCode,
         pressed: bool,
-        _text: Option<&str>,
-        _modifiers: ModifierFlags,
+        text: Option<&str>,
+        modifiers: ModifierFlags,
     ) -> Result<()> {
         self.held.record_key(key, pressed);
         if let Some((dev, kb)) = self.keyboard.clone() {
-            if let Some(code) = protocol_to_evdev_keycode(key) {
+            let resolved = protocol_to_evdev_keycode(key)
+                .map(|c| (c, false))
+                .or_else(|| match key {
+                    KeyCode::Unicode(ch) => unicode_char_to_evdev(ch),
+                    _ => text
+                        .filter(|s| s.chars().count() == 1)
+                        .and_then(|s| s.chars().next())
+                        .and_then(unicode_char_to_evdev),
+                });
+            if let Some((code, needs_shift)) = resolved {
+                let synth_shift = needs_shift && !modifiers.shift;
+                if synth_shift && pressed {
+                    kb.key(42, reis::ei::keyboard::KeyState::Press);
+                }
                 let st = if pressed {
                     reis::ei::keyboard::KeyState::Press
                 } else {
                     reis::ei::keyboard::KeyState::Released
                 };
                 kb.key(code, st);
+                if synth_shift && !pressed {
+                    kb.key(42, reis::ei::keyboard::KeyState::Released);
+                }
                 return self.flush_dev(&dev);
             }
         }
@@ -1072,6 +1133,7 @@ fn evdev_keycode_to_protocol(code: u32) -> KeyCode {
         113 => KeyCode::AudioVolumeMute,
         114 => KeyCode::AudioVolumeDown,
         115 => KeyCode::AudioVolumeUp,
+        117 => KeyCode::NumpadEqual,
         119 => KeyCode::Pause,
         125 => KeyCode::MetaLeft,
         126 => KeyCode::MetaRight,
@@ -1202,6 +1264,7 @@ fn protocol_to_evdev_keycode(key: KeyCode) -> Option<u32> {
         KeyCode::AudioVolumeMute => 113,
         KeyCode::AudioVolumeDown => 114,
         KeyCode::AudioVolumeUp => 115,
+        KeyCode::NumpadEqual => 117,
         KeyCode::Pause => 119,
         KeyCode::MetaLeft => 125,
         KeyCode::MetaRight => 126,
@@ -1223,6 +1286,62 @@ fn protocol_to_evdev_keycode(key: KeyCode) -> Option<u32> {
         KeyCode::F23 => 193,
         KeyCode::F24 => 194,
         KeyCode::Unknown(c) => c,
+        _ => return None,
+    })
+}
+
+fn unicode_char_to_evdev(ch: char) -> Option<(u32, bool)> {
+    Some(match ch {
+        'a' => (30, false), 'A' => (30, true),
+        'b' => (48, false), 'B' => (48, true),
+        'c' => (46, false), 'C' => (46, true),
+        'd' => (32, false), 'D' => (32, true),
+        'e' => (18, false), 'E' => (18, true),
+        'f' => (33, false), 'F' => (33, true),
+        'g' => (34, false), 'G' => (34, true),
+        'h' => (35, false), 'H' => (35, true),
+        'i' => (23, false), 'I' => (23, true),
+        'j' => (36, false), 'J' => (36, true),
+        'k' => (37, false), 'K' => (37, true),
+        'l' => (38, false), 'L' => (38, true),
+        'm' => (50, false), 'M' => (50, true),
+        'n' => (49, false), 'N' => (49, true),
+        'o' => (24, false), 'O' => (24, true),
+        'p' => (25, false), 'P' => (25, true),
+        'q' => (16, false), 'Q' => (16, true),
+        'r' => (19, false), 'R' => (19, true),
+        's' => (31, false), 'S' => (31, true),
+        't' => (20, false), 'T' => (20, true),
+        'u' => (22, false), 'U' => (22, true),
+        'v' => (47, false), 'V' => (47, true),
+        'w' => (17, false), 'W' => (17, true),
+        'x' => (45, false), 'X' => (45, true),
+        'y' => (21, false), 'Y' => (21, true),
+        'z' => (44, false), 'Z' => (44, true),
+        '1' => (2, false), '!' => (2, true),
+        '2' => (3, false), '@' => (3, true),
+        '3' => (4, false), '#' => (4, true),
+        '4' => (5, false), '$' => (5, true),
+        '5' => (6, false), '%' => (6, true),
+        '6' => (7, false), '^' => (7, true),
+        '7' => (8, false), '&' => (8, true),
+        '8' => (9, false), '*' => (9, true),
+        '9' => (10, false), '(' => (10, true),
+        '0' => (11, false), ')' => (11, true),
+        '-' => (12, false), '_' => (12, true),
+        '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true),
+        ']' => (27, false), '}' => (27, true),
+        '\\' => (43, false), '|' => (43, true),
+        ';' => (39, false), ':' => (39, true),
+        '\'' => (40, false), '"' => (40, true),
+        '`' => (41, false), '~' => (41, true),
+        ',' => (51, false), '<' => (51, true),
+        '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        ' ' => (57, false),
+        '\t' => (15, false),
+        '\n' | '\r' => (28, false),
         _ => return None,
     })
 }

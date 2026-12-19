@@ -355,6 +355,7 @@ impl MoveFreelyEngine {
         std::fs::create_dir_all(&data_dir)?;
         let config_path = data_dir.join("config.toml");
 
+        let override_was_set = override_config.is_some();
         let mut cfg = match override_config {
             Some(mut c) => {
                 c.normalize_input_settings();
@@ -363,6 +364,13 @@ impl MoveFreelyEngine {
             }
             None => AppConfig::load_or_create(&config_path)?,
         };
+        if matches!(mode, EngineMode::Native) && !override_was_set {
+            let os_autostart = autostart::is_launch_on_startup_enabled();
+            if cfg.launch_on_startup != os_autostart {
+                cfg.launch_on_startup = os_autostart;
+                let _ = cfg.save(&config_path);
+            }
+        }
 
         let identity = DeviceIdentity::load_or_generate(&data_dir)?;
         let trust_store = TrustedPeerStore::load_or_create(&data_dir)?;
@@ -465,8 +473,10 @@ impl MoveFreelyEngine {
             net_tx,
         );
 
-        let (shut_tx, shut_rx) = watch::channel(false);
-        let listen_addr = net.start_listener(shut_rx).await?;
+        let (mut shut_tx, shut_rx) = watch::channel(false);
+        let (listen_addr, mut listener_task) = net
+            .start_listener_on(&cfg.bind_ip, cfg.listen_port, shut_rx)
+            .await?;
         let actual_port = listen_addr.port();
 
         let discovery = DiscoveryService::start(
@@ -552,9 +562,79 @@ impl MoveFreelyEngine {
                         if matches!(cmd, EngineCommand::Shutdown) {
                             state.shutdown();
                             let _ = shut_tx.send(true);
+                            let _ = listener_task.await;
                             break;
                         }
-                        state.handle_command(cmd);
+                        if let EngineCommand::UpdateConfig(mut new_cfg) = cmd {
+                            new_cfg.bind_ip = new_cfg.bind_ip.trim().to_string();
+                            let (old_bind_ip, old_port) = {
+                                let c = state.config.lock().unwrap();
+                                (c.bind_ip.clone(), c.listen_port)
+                            };
+                            if new_cfg.bind_ip != old_bind_ip || new_cfg.listen_port != old_port {
+                                if new_cfg.bind_ip.parse::<std::net::IpAddr>().is_err() {
+                                    state.notify(
+                                        "error",
+                                        format!("Invalid bind IP '{}'; keeping {old_bind_ip}:{old_port}", new_cfg.bind_ip),
+                                    );
+                                    new_cfg.bind_ip = old_bind_ip;
+                                    new_cfg.listen_port = old_port;
+                                } else {
+                                    let _ = shut_tx.send(true);
+                                    let _ = listener_task.await;
+                                    let (new_shut_tx, new_shut_rx) = watch::channel(false);
+                                    match state
+                                        .net
+                                        .start_listener_on(&new_cfg.bind_ip, new_cfg.listen_port, new_shut_rx)
+                                        .await
+                                    {
+                                        Ok((addr, task)) => {
+                                            shut_tx = new_shut_tx;
+                                            listener_task = task;
+                                            state.actual_listen_port = addr.port();
+                                            let pairing_open = state.net.pairing.current_pin().is_some();
+                                            let _ = state.discovery.advertise(
+                                                &new_cfg.device_name,
+                                                state.actual_listen_port,
+                                                pairing_open,
+                                            );
+                                            state.notify("info", format!("Listener moved to {addr}"));
+                                        }
+                                        Err(e) => {
+                                            state.notify(
+                                                "error",
+                                                format!(
+                                                    "Failed binding {}:{}: {e}; restoring {old_bind_ip}:{old_port}",
+                                                    new_cfg.bind_ip, new_cfg.listen_port
+                                                ),
+                                            );
+                                            new_cfg.bind_ip = old_bind_ip.clone();
+                                            new_cfg.listen_port = old_port;
+                                            let (fallback_tx, fallback_rx) = watch::channel(false);
+                                            match state
+                                                .net
+                                                .start_listener_on(&old_bind_ip, old_port, fallback_rx)
+                                                .await
+                                            {
+                                                Ok((addr, task)) => {
+                                                    shut_tx = fallback_tx;
+                                                    listener_task = task;
+                                                    state.actual_listen_port = addr.port();
+                                                }
+                                                Err(restore_err) => {
+                                                    shut_tx = fallback_tx;
+                                                    listener_task = tokio::spawn(async {});
+                                                    tracing::error!(error = %restore_err, "failed restoring previous listener");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            state.handle_command(EngineCommand::UpdateConfig(new_cfg));
+                        } else {
+                            state.handle_command(cmd);
+                        }
                     }
                     Some(nev) = incoming_events.recv() => {
                         state.handle_network_event(nev);

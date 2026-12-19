@@ -318,13 +318,30 @@ impl NetworkManager {
     }
 
     /// Start the TLS listener loop on the configured `bind_ip:listen_port`.
-    pub async fn start_listener(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Result<SocketAddr> {
+    pub async fn start_listener(&self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Result<SocketAddr> {
         let (bind_ip, port) = {
             let cfg = self.config.lock().unwrap();
             (cfg.bind_ip.clone(), cfg.listen_port)
         };
-        let bind_addr = format!("{bind_ip}:{port}");
-        let listener = TcpListener::bind(&bind_addr)
+        let (addr, _task) = self.start_listener_on(&bind_ip, port, shutdown_rx).await?;
+        Ok(addr)
+    }
+
+    /// Start the TLS listener loop on an explicit `bind_ip` and `port`, returning
+    /// both the bound address and the background accept-loop task handle so callers
+    /// can cleanly stop and rebind when network settings change.
+    pub async fn start_listener_on(
+        &self,
+        bind_ip: &str,
+        port: u16,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        let ip: std::net::IpAddr = bind_ip
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid bind IP '{bind_ip}'"))?;
+        let bind_addr = SocketAddr::new(ip, port);
+        let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("binding TLS listener at {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
@@ -334,7 +351,7 @@ impl NetworkManager {
         let acceptor = TlsAcceptor::from(server_cfg);
         let mgr = self.clone();
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -363,7 +380,7 @@ impl NetworkManager {
             }
         });
 
-        Ok(local_addr)
+        Ok((local_addr, task))
     }
 
     async fn handle_inbound(

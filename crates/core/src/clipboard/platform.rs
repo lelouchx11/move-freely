@@ -545,26 +545,41 @@ impl ClipboardBackend for LinuxClipboard {
             }));
         }
         if let Ok(txt) = ab.get_text() {
-            if !txt.is_empty() {
+            let html = linux_read_mime_text("text/html");
+            let rtf = linux_read_mime_text("text/rtf")
+                .or_else(|| linux_read_mime_text("application/rtf"));
+            if !txt.is_empty() || html.is_some() || rtf.is_some() {
                 return Ok(Some(ClipboardPayload::Text {
                     plain: txt,
-                    html: None,
-                    rtf: None,
+                    html,
+                    rtf,
                 }));
             }
+        } else if let Some(rtf) = linux_read_mime_text("text/rtf")
+            .or_else(|| linux_read_mime_text("application/rtf"))
+        {
+            return Ok(Some(ClipboardPayload::Text {
+                plain: String::new(),
+                html: linux_read_mime_text("text/html"),
+                rtf: Some(rtf),
+            }));
         }
         Ok(None)
     }
 
     fn write_snapshot(&mut self, payload: &ClipboardPayload) -> Result<()> {
         match payload {
-            ClipboardPayload::Text { plain, html, .. } => {
+            ClipboardPayload::Text { plain, html, rtf } => {
                 if let Some(ab) = self.arboard.as_mut() {
                     if let Some(h) = html {
                         ab.set().html(h, Some(plain))?;
-                    } else {
+                    } else if !plain.is_empty() {
                         ab.set_text(plain)?;
+                    } else if let Some(r) = rtf {
+                        linux_write_mime_bytes("text/rtf", r.as_bytes())?;
                     }
+                } else if let Some(r) = rtf {
+                    linux_write_mime_bytes("text/rtf", r.as_bytes())?;
                 }
             }
             ClipboardPayload::Image { png_bytes, .. } => {
@@ -586,33 +601,69 @@ impl ClipboardBackend for LinuxClipboard {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_read_file_uris() -> Option<Vec<PathBuf>> {
+fn linux_read_mime_bytes(mime: &str) -> Option<Vec<u8>> {
     let out = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         std::process::Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/uri-list"])
+            .args(["--no-newline", "--type", mime])
             .output()
             .ok()?
     } else {
         std::process::Command::new("xclip")
-            .args(["-o", "-selection", "clipboard", "-t", "text/uri-list"])
+            .args(["-o", "-selection", "clipboard", "-t", mime])
             .output()
             .ok()?
     };
-    if !out.status.success() {
+    if !out.status.success() || out.stdout.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(raw) = trimmed.strip_prefix("file://") {
-            let decoded = percent_decode(raw);
-            let p = PathBuf::from(decoded);
-            if p.exists() {
-                paths.push(p);
-            }
-        }
+    Some(out.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_read_mime_text(mime: &str) -> Option<String> {
+    let bytes = linux_read_mime_bytes(mime)?;
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_write_mime_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let tool = if is_wayland { "wl-copy" } else { "xclip" };
+    let mut cmd = std::process::Command::new(tool);
+    if is_wayland {
+        cmd.args(["--type", mime]);
+    } else {
+        cmd.args(["-i", "-selection", "clipboard", "-t", mime]);
     }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("failed to run {tool} for {mime}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| anyhow::anyhow!("failed writing {mime} to {tool}: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| anyhow::anyhow!("failed waiting for {tool}: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("{tool} exited with status {status} while writing {mime}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_read_file_uris() -> Option<Vec<PathBuf>> {
+    let bytes = linux_read_mime_bytes("text/uri-list")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let paths: Vec<PathBuf> = parse_file_uri_list(&text)
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect();
     if paths.is_empty() {
         None
     } else {
@@ -622,31 +673,62 @@ fn linux_read_file_uris() -> Option<Vec<PathBuf>> {
 
 #[cfg(target_os = "linux")]
 fn linux_write_file_uris(paths: &[PathBuf]) -> Result<()> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-    let uri_list: String = paths
-        .iter()
-        .map(|p| format!("file://{}\r\n", p.to_string_lossy()))
-        .collect();
-    let mut cmd = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        let mut c = std::process::Command::new("wl-copy");
-        c.args(["--type", "text/uri-list"]);
-        c
-    } else {
-        let mut c = std::process::Command::new("xclip");
-        c.args(["-i", "-selection", "clipboard", "-t", "text/uri-list"]);
-        c
-    };
-    if let Ok(mut child) = cmd.stdin(Stdio::piped()).spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(uri_list.as_bytes());
-        }
-        let _ = child.wait();
-    }
-    Ok(())
+    let uri_list = format_file_uri_list(paths);
+    linux_write_mime_bytes("text/uri-list", uri_list.as_bytes())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn format_file_uri_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("file://{}\r\n", percent_encode_uri_path(p)))
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_file_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(raw) = trimmed.strip_prefix("file://") {
+            let decoded = percent_decode(raw);
+            paths.push(PathBuf::from(decoded));
+        }
+    }
+    paths
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn percent_encode_uri_path(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let owned = path.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let bytes = owned.as_bytes();
+
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -675,5 +757,20 @@ mod tests {
     fn cf_html_round_trips_fragment() {
         let formatted = format_cf_html("<b>hello</b>");
         assert_eq!(extract_cf_html_fragment(formatted), "<b>hello</b>");
+    }
+
+    #[test]
+    fn file_uri_list_round_trips_special_chars() {
+        let paths = vec![
+            PathBuf::from("/tmp/hello world/report #1 (100%)?.pdf"),
+            PathBuf::from("/tmp/café/notes.txt"),
+        ];
+        let encoded = format_file_uri_list(&paths);
+        assert!(encoded.contains("%20"));
+        assert!(encoded.contains("%23"));
+        assert!(encoded.contains("%25"));
+        assert!(encoded.contains("%3F"));
+        let decoded = parse_file_uri_list(&encoded);
+        assert_eq!(decoded, paths);
     }
 }

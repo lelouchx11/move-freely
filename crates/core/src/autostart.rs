@@ -117,7 +117,21 @@ pub fn is_launch_on_startup_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        false
+        use windows::core::HSTRING;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        };
+        let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = HSTRING::from(APP_NAME);
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, 0, KEY_QUERY_VALUE, &mut hkey).is_err() {
+                return false;
+            }
+            let exists = RegQueryValueExW(hkey, &name, None, None, None, None).is_ok();
+            let _ = RegCloseKey(hkey);
+            exists
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
